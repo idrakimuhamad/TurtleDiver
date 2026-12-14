@@ -1,33 +1,30 @@
+import AppKit
 import SwiftUI
+import CoreImage.CIFilterBuiltins
 
 // MARK: - Dashboard View
 
-/// Live view of the proxy engine: on/off, listening ports, system proxy,
-/// policy health badges, and the request table (shared with the main window's
-/// expanded dashboard via `RequestsCard`).
+/// Same-Wi-Fi sharing controls hosted in the Devices section.
 struct DashboardView: View {
     @ObservedObject private var controller = EngineController.shared
     @ObservedObject private var settings = SettingsManager.shared
     @State private var revealSharePassword = false
     @State private var confirmPasswordReset = false
     @State private var showSetupSteps = false
+    @State private var revealShareQR = false
+    @State private var revealTailnetQR = false
 
     var body: some View {
-        Form {
-            engineSection
-            shareSection
-            policySection
-            detailSection
-            requestSection
+        shareSection.onDisappear {
+            revealShareQR = false
+            revealTailnetQR = false
         }
-        .formStyle(.grouped)
-        .onAppear { controller.refreshRequests() }
     }
 
     // MARK: Share with a device
 
     private var shareSection: some View {
-        Section {
+        VStack(alignment: .leading, spacing: 14) {
             Toggle("Share with a device", isOn: $settings.shareWithDevice)
                 .padding(.vertical, 4)
 
@@ -36,11 +33,45 @@ struct DashboardView: View {
                     .font(.system(size: 11))
                     .foregroundStyle(shareStatusColor)
 
+                    if controller.tailnetShareState != .notInstalled {
+                    LabeledContent("Tailscale") {
+                        Label(tailnetShareStatus, systemImage: tailnetShareStatusSymbol)
+                            .font(.system(size: 11))
+                            .foregroundStyle(tailnetShareStatusColor)
+                    }
+                    Text("Works on iPhone and iPad over Wi-Fi only, not on cellular.")
+                        .font(.system(size: 10)).foregroundStyle(.tertiary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Text("If the setup URL uses HTTP, iOS may not accept it as an automatic proxy configuration; use the manual server and port instead.")
+                        .font(.system(size: 11)).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    if let tailnetURL = controller.tailnetPACURL {
+                        LabeledContent("Tailscale Setup URL") { shareCopyValue(tailnetURL) }
+                        Button(revealTailnetQR ? "Hide setup QR" : "Reveal setup QR") { revealTailnetQR.toggle() }
+                        if revealTailnetQR { SetupQRCodeView(value: tailnetURL).frame(width: 150, height: 150) }
+                    }
+                    if !tailnetRefusedClients.isEmpty {
+                        Text("TAILSCALE DEVICES REFUSED").font(.system(size: 9, weight: .bold)).foregroundStyle(.tertiary)
+                        ForEach(tailnetRefusedClients, id: \.address) { client in
+                            HStack(spacing: 7) {
+                                Text(client.address).font(.system(size: 10, design: .monospaced))
+                                Text("· \(client.attempts) \(client.attempts == 1 ? "attempt" : "attempts") · \(client.lastAttempt, style: .relative) ago")
+                                    .font(.system(size: 10)).foregroundStyle(.secondary)
+                            }
+                        }
+                        Text("Sign the phone in to the same Tailscale account as this Mac.")
+                            .font(.system(size: 10)).foregroundStyle(.tertiary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+
                 if case let .active(host, port) = controller.shareState {
                     LabeledContent("Server") { shareCopyValue(host) }
                     LabeledContent("Port") { shareCopyValue(String(port)) }
                     if let setupURL = controller.sharePACURL {
                         LabeledContent("Setup URL") { shareCopyValue(setupURL) }
+                        Button(revealShareQR ? "Hide setup QR" : "Reveal setup QR") { revealShareQR.toggle() }
+                        if revealShareQR { SetupQRCodeView(value: setupURL).frame(width: 150, height: 150) }
                     }
                     LabeledContent("Username") {
                         Text(controller.shareUsername).font(.system(size: 11, design: .monospaced))
@@ -86,9 +117,9 @@ struct DashboardView: View {
                     }
                     .font(.system(size: 11, weight: .medium))
 
-                    if !controller.shareRefusedClients.isEmpty {
+                    if !lanRefusedClients.isEmpty {
                         Text("NEEDS APPROVAL").font(.system(size: 9, weight: .bold)).foregroundStyle(.tertiary)
-                        ForEach(controller.shareRefusedClients, id: \.address) { client in
+                        ForEach(lanRefusedClients, id: \.address) { client in
                             HStack(spacing: 7) {
                                 Text(client.address).font(.system(size: 10, design: .monospaced))
                                 Text("· \(client.attempts) \(client.attempts == 1 ? "attempt" : "attempts") · \(client.lastAttempt, style: .relative) ago")
@@ -114,8 +145,7 @@ struct DashboardView: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
-        } header: {
-            Text("Share with a device").font(.system(size: 12, weight: .regular)).textCase(.uppercase)
+
         }
         .alert("Regenerate the share password?", isPresented: $confirmPasswordReset) {
             Button("Cancel", role: .cancel) {}
@@ -148,6 +178,42 @@ struct DashboardView: View {
         return .secondary
     }
 
+    private var tailnetShareStatus: String {
+        switch controller.tailnetShareState {
+        case .notInstalled: return "Tailscale is not installed"
+        case .waitingForEngine: return "Waiting for the proxy engine"
+        case .waitingForTunnel: return "Waiting for VPN connection"
+        case .checking: return "Checking…"
+        case .tailscaleNotRunning: return "Tailscale is not running"
+        case .noAddress: return "No Tailscale address found"
+        case .active: return "Ready on your tailnet"
+        case .failed(let message): return "Sharing failed: \(message)"
+        }
+    }
+
+    private var tailnetShareStatusSymbol: String {
+        if case .active = controller.tailnetShareState { return "checkmark.circle.fill" }
+        if case .failed = controller.tailnetShareState { return "exclamationmark.triangle.fill" }
+        return "hourglass"
+    }
+
+    private var tailnetShareStatusColor: Color {
+        if case .active = controller.tailnetShareState { return .green }
+        if case .failed = controller.tailnetShareState { return .orange }
+        return .secondary
+    }
+
+    /// Devices the LAN listener refused: an Allow button can approve these.
+    private var lanRefusedClients: [RefusedClient] {
+        controller.shareRefusedClients.filter { !$0.viaTailnet }
+    }
+
+    /// Peers the tailnet listener refused. They need a Tailscale sign-in, not an
+    /// Allow button: the LAN allow-list does nothing on that listener.
+    private var tailnetRefusedClients: [RefusedClient] {
+        controller.shareRefusedClients.filter(\.viaTailnet)
+    }
+
     private func shareCopyValue(_ value: String) -> some View {
         HStack(spacing: 5) {
             Text(value).font(.system(size: 11, design: .monospaced))
@@ -163,186 +229,69 @@ struct DashboardView: View {
         NSPasteboard.general.setString(value, forType: .string)
     }
 
-    // MARK: Engine controls
+}
 
-    private var engineSection: some View {
-        Section {
-            Toggle("Proxy Engine", isOn: Binding(
-                get: { controller.engineRunning },
-                set: { controller.setEngineEnabled($0) }
-            ))
-            .padding(.vertical, 4)
+private struct SetupQRCodeView: View {
+    let value: String
+    private let context = CIContext()
+    var body: some View {
+        let filter = CIFilter.qrCodeGenerator()
+        let image = {
+            filter.message = Data(value.utf8)
+            filter.correctionLevel = "M"
+            return filter.outputImage.flatMap { context.createCGImage($0.transformed(by: CGAffineTransform(scaleX: 8, y: 8)), from: $0.extent.applying(CGAffineTransform(scaleX: 8, y: 8))) }
+        }()
+        return Group {
+            if let image { Image(decorative: image, scale: 1).interpolation(.none).resizable() }
+        }.accessibilityLabel("Setup QR code; contains a private setup URL")
+    }
+}
 
-            Toggle("Use as System Proxy", isOn: Binding(
-                get: { controller.systemProxyOn },
-                set: { on in
-                    Task { await controller.setSystemProxyEnabled(on) }
-                }
-            ))
-            .disabled(!controller.engineRunning || controller.systemProxyBusy)
-            .padding(.vertical, 4)
-
-            if controller.systemProxyBusy {
-                HStack(spacing: 6) {
-                    ProgressView().controlSize(.small)
-                    Text("Applying proxy settings…")
-                        .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
-                }
-            }
-
-            if controller.engineRunning {
-                LabeledContent("HTTP") {
-                    Text(verbatim: controller.httpPort.map { "127.0.0.1:\($0)" } ?? "off")
-                        .font(.system(size: 12, design: .monospaced))
-                }
-                LabeledContent("SOCKS5") {
-                    Text(verbatim: controller.socks5Port.map { "127.0.0.1:\($0)" } ?? "off")
-                        .font(.system(size: 12, design: .monospaced))
-                }
-            }
-
-            if let error = controller.lastError {
-                Label(error, systemImage: "exclamationmark.triangle.fill")
-                    .font(.system(size: 12))
-                    .foregroundColor(.orange)
-            }
-        } header: {
-            Text("Engine")
-                .font(.system(size: 12, weight: .regular))
-                .textCase(.uppercase)
+struct ExitNodeControls: View {
+    @ObservedObject private var controller = EngineController.shared
+    @ObservedObject private var settings = SettingsManager.shared
+    private var failed: Bool {
+        if case .failed = controller.exitNodeState { return true }
+        return false
+    }
+    private var status: String {
+        switch controller.exitNodeState {
+        case .off: "Off"
+        case .notInstalled: "Tailscale is not installed"
+        case .waitingForTunnel: "Waiting for VPN connection"
+        case .checking: "Checking"
+        case .advertising: "Advertising"
+        case .waitingForApproval: "Waiting for approval in admin console"
+        case .failed(let message): message
         }
     }
-
-    // MARK: Policies
-
-    private var policySection: some View {
-        Section {
-            if controller.policySummaries.isEmpty {
-                Text("No policies defined in the active profile.")
-                    .font(.system(size: 12))
-                    .foregroundColor(.secondary)
+    private var symbol: String {
+        switch controller.exitNodeState {
+        case .off: "circle"
+        case .advertising: "checkmark.circle"
+        case .failed, .notInstalled: "exclamationmark.triangle"
+        case .waitingForTunnel, .checking, .waitingForApproval: "clock"
+        }
+    }
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            if controller.isTailscaleInstalled {
+                Toggle("Use this Mac as an exit node while the VPN is connected", isOn: $settings.tailscaleExitNode)
             } else {
-                ForEach(controller.policySummaries, id: \.name) { summary in
-                    HStack {
-                        Text(summary.name)
-                            .font(.system(size: 12, weight: .medium))
-                        Text(kindDescription(summary.kind))
-                            .font(.system(size: 11))
-                            .foregroundColor(.secondary)
-                        Spacer()
-                        policyBadge(summary)
-                    }
-                    .padding(.vertical, 2)
-                }
+                Text("Install Tailscale to offer this Mac as an exit node.").foregroundStyle(.secondary)
             }
-            selectGroupOverrides
-        } header: {
-            Text("Policies")
-                .font(.system(size: 12, weight: .regular))
-                .textCase(.uppercase)
-        }
-    }
-
-    /// One-tap override pickers for `select` groups (persisted by PolicyStore).
-    @ViewBuilder
-    private var selectGroupOverrides: some View {
-        let groups = ProfileManager.shared.activeProfile.groups.filter { $0.type == .select }
-        ForEach(groups) { group in
-            Picker(group.name, selection: Binding(
-                get: {
-                    controller.engine.policyStore.selection(forGroup: group.name)
-                        ?? group.policies.first
-                        ?? BuiltinPolicy.direct.rawValue
-                },
-                set: { newValue in
-                    controller.engine.policyStore.setSelection(newValue, forGroup: group.name)
-                }
-            )) {
-                ForEach(group.policies, id: \.self) { member in
-                    Text(member).tag(member)
-                }
+            if failed || (controller.isTailscaleInstalled && settings.tailscaleExitNode) {
+                MainStatusLabel(title: status, symbol: symbol)
             }
-            .padding(.vertical, 2)
-        }
-    }
-
-    private func kindDescription(_ kind: PolicySummary.Kind) -> String {
-        switch kind {
-        case .builtin:
-            return "built-in"
-        case .proxy(let type, let host, let port):
-            return "\(type.rawValue) \(host):\(port)"
-        case .group(let type, let members):
-            return "\(type.rawValue) · \(members.joined(separator: ", "))"
-        }
-    }
-
-    @ViewBuilder
-    private func policyBadge(_ summary: PolicySummary) -> some View {
-        let health = summary.health
-        switch health.lastResult {
-        case .notProbed:
-            Text("–")
-                .font(.system(size: 11, design: .monospaced))
-                .foregroundColor(.secondary)
-        case .success(let ms):
-            Text(String(format: "%.0f ms", ms))
-                .font(.system(size: 11, design: .monospaced))
-                .foregroundColor(.green)
-        case .failure:
-            Text("fail")
-                .font(.system(size: 11, design: .monospaced))
-                .foregroundColor(.red)
-        case .timeout:
-            Text("timeout")
-                .font(.system(size: 11, design: .monospaced))
-                .foregroundColor(.orange)
-        }
-    }
-
-    // MARK: Request details
-
-    /// Two switches, because they answer two different questions: whether to
-    /// keep detail at all, and whether to keep the parts of it that are
-    /// somebody's credentials. The second one is off until asked for.
-    private var detailSection: some View {
-        Section {
-            Toggle("Record request details", isOn: Binding(
-                get: { settings.recordRequestDetails },
-                set: { on in
-                    settings.recordRequestDetails = on
-                    controller.refreshRequestDetailSettings()
+            if controller.isTailscaleInstalled && settings.tailscaleExitNode {
+                if case .waitingForApproval = controller.exitNodeState {
+                    Link("Approve in the admin console", destination: URL(string: "https://login.tailscale.com/admin/machines")!)
                 }
-            ))
-            .padding(.vertical, 4)
-
-            Toggle("Show sensitive header values", isOn: Binding(
-                get: { settings.revealSensitiveHeaders },
-                set: { on in
-                    settings.revealSensitiveHeaders = on
-                    controller.refreshRequestDetailSettings()
-                }
-            ))
-            .disabled(!settings.recordRequestDetails)
-            .help("Applies to requests made from now on: a value hidden at capture time is not kept anywhere to reveal later.")
-            .padding(.vertical, 4)
-        } header: {
-            Text("Request details")
-                .font(.system(size: 12, weight: .regular))
-                .textCase(.uppercase)
-        } footer: {
-            // Short: macOS renders section footers on one line and truncates.
-            Text("Memory only, never in the debug log. Sensitive values stay hidden unless allowed.")
-                .font(.system(size: 11))
-        }
-    }
-
-    // MARK: Requests
-
-    private var requestSection: some View {
-        Section {
-            RequestsCard(compactRows: true, chrome: false)
+                Text("The phone's traffic leaves through this Mac and is not matched against your routing rules. The Mac must stay awake. On the phone, use Tailscale's Use Exit Node and Stop Using Exit Node actions.")
+                    .foregroundStyle(.secondary)
+                Text("Traffic may bypass the VPN. Check an address only reachable through the VPN; the public IP matches the VPN only when all traffic goes through it.")
+                    .foregroundStyle(.secondary)
+            }
         }
     }
 }

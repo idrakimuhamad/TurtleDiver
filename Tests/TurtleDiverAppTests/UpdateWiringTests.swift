@@ -20,7 +20,7 @@ final class UpdateWiringTests: XCTestCase {
     // MARK: - Launch
 
     /// The check runs at launch only if the user has left it on, only after the
-    /// window exists, and never on the thread that has to paint it.
+    /// status item exists, and never on the thread that has to paint the UI.
     func testTheLaunchCheckIsGatedAndRunsLastAndOffTheMainActor() throws {
         let code = try strippedCode(at: appDelegate)
         let launch = try body(of: "func applicationDidFinishLaunching", in: code)
@@ -32,13 +32,15 @@ final class UpdateWiringTests: XCTestCase {
                                  "the toggle has to reach the check")
         let task = try XCTUnwrap(launch.range(of: "Task {"),
                                  "an async check must not be awaited inline at launch")
-        let window = try XCTUnwrap(launch.range(of: "resizeWindowForContent()"),
-                                   "the window is still sized before the check")
+        let statusItem = try XCTUnwrap(launch.range(of: "menuBarManager = MenuBarManager()"),
+                                       "the status item must exist before the check")
+        XCTAssertFalse(launch.contains("setupMainWindow"), "launch remains menu-bar first")
+        XCTAssertFalse(launch.contains("makeKeyAndOrderFront"), "launch must not show a window")
 
         XCTAssertLessThan(task.lowerBound, call.lowerBound)
         // Last: a launch must never wait on the network, however briefly.
-        XCTAssertLessThan(window.lowerBound, gate.lowerBound)
-        XCTAssertLessThan(window.lowerBound, task.lowerBound)
+        XCTAssertLessThan(statusItem.lowerBound, gate.lowerBound)
+        XCTAssertLessThan(statusItem.lowerBound, task.lowerBound)
     }
 
     /// One request, in a detached task. The transport waits on a semaphore
@@ -58,21 +60,37 @@ final class UpdateWiringTests: XCTestCase {
 
     // MARK: - Where a release shows up
 
-    func testTheMainWindowShowsABannerOnlyWhileThereIsAnOffer() throws {
+    func testThePopoverAndOverviewShowBannersOnlyWhileThereIsAnOffer() throws {
         let code = try strippedCode(at: mainView)
-        let view = try body(of: "var body: some View", in: code)
-        XCTAssertLessThan(view.count, 4_000)
-
-        XCTAssertNotNil(view.range(of: "if let offer = updates.offer"),
-                        "the banner must be conditional — an update is not wallpaper")
-        XCTAssertNotNil(code.range(of: "(NSApp.delegate as? AppDelegate)?.openSettingsRoute(.updates)"),
-                        "the banner opens the pane that can explain itself")
+        let popoverConnection = try body(of: "private var connectionPane", in: code)
+        XCTAssertLessThan(popoverConnection.count, 4_000, "the slice must end at Traffic's next declaration")
+        let popoverCondition = try XCTUnwrap(popoverConnection.range(of: "if let offer = updates.offer"),
+                                             "the Connection pane banner must be conditional")
+        let popoverBanner = try XCTUnwrap(popoverConnection.range(of: "updateBanner(offer)"),
+                                           "the Connection pane must host the banner")
+        XCTAssertLessThan(popoverCondition.lowerBound, popoverBanner.lowerBound)
+        XCTAssertEqual(code.components(separatedBy: "updateBanner(offer)").count - 1, 1,
+                       "the popover banner must have no unconditional use")
+        XCTAssertEqual(code.components(separatedBy: "openSettings(.updates)").count - 1, 1,
+                       "the popover banner routes to Updates exactly once")
 
         let banner = try body(of: "private func updateBanner", in: code)
         XCTAssertLessThan(banner.count, 3_000)
-        // Nothing in this window installs anything.
-        XCTAssertFalse(banner.contains("URLSession"), "the window must not download")
-        XCTAssertFalse(banner.contains("installer"), "the window must not touch the release's files")
+        XCTAssertFalse(banner.contains("URLSession"), "the popover must not download")
+        XCTAssertFalse(banner.contains("installer"), "the popover must not touch release files")
+
+        let overviewCode = try strippedCode(at: "VPNConnect/Views/OverviewView.swift")
+        let overviewBody = try body(of: "var body: some View", in: overviewCode)
+        XCTAssertLessThan(overviewBody.count, 7_000, "the slice must end at the next Overview declaration")
+        let overviewCondition = try XCTUnwrap(overviewBody.range(of: "if let offer = updates.offer"),
+                                              "the Overview banner must be conditional")
+        let overviewRoute = try XCTUnwrap(overviewBody.range(of: "openSettingsRoute(.updates)"),
+                                          "the Overview banner opens the Updates pane")
+        XCTAssertLessThan(overviewCondition.lowerBound, overviewRoute.lowerBound)
+        XCTAssertEqual(overviewCode.components(separatedBy: "openSettingsRoute(.updates)").count - 1, 1,
+                       "the Overview banner route must occur exactly once")
+        XCTAssertFalse(overviewBody.contains("URLSession"), "Overview must not download")
+        XCTAssertFalse(overviewBody.contains("installer"), "Overview must not touch release files")
     }
 
     func testTheStatusItemGainsARowOnlyWhileThereIsAnOffer() throws {

@@ -13,6 +13,7 @@ struct AdvancedView: View {
     /// Which credentials exist in the Keychain — never their values.
     @State private var presentCredentials: Set<String> = []
     @State private var didReset = false
+    @State private var resetTask: Task<Void, Never>?
 
     private var profilesDirectory: String { ProfileManager.shared.profilesDirectory.path }
     private var profileNames: [String] { ProfileManager.shared.listProfileNames() }
@@ -122,18 +123,28 @@ struct AdvancedView: View {
             SettingsRow(label: "Reset all settings",
                         caption: "Clears saved preferences and deletes the three Keychain credentials. Profiles on disk are kept.",
                         isLast: true) {
-                Button("Reset…", role: .destructive) {
+                Button(settings.isResetting ? "Resetting…" : "Reset…", role: .destructive) {
                     showResetAlert = true
                 }
                 .controlSize(.small)
+                .disabled(settings.isResetting)
             }
         }
         .alert("Reset all settings?", isPresented: $showResetAlert) {
             Button("Reset", role: .destructive) {
                 Task {
+                    guard !settings.isResetting else { return }
+                    didReset = false
+                    resetTask?.cancel()
                     await SettingsManager.shared.resetAllSettings()
                     refreshCredentials()
                     didReset = true
+                    resetTask = Task { @MainActor in
+                        try? await Task.sleep(for: .seconds(2))
+                        guard !Task.isCancelled else { return }
+                        didReset = false
+                        resetTask = nil
+                    }
                 }
             }
             Button("Cancel", role: .cancel) {}
@@ -142,11 +153,16 @@ struct AdvancedView: View {
         }
         .overlay(alignment: .bottomLeading) {
             if didReset {
-                Text("Settings reset.")
+                Text("Reset action completed.")
                     .font(.system(size: 10.5))
                     .foregroundStyle(.tertiary)
                     .offset(y: 16)
             }
+        }
+        .onDisappear {
+            resetTask?.cancel()
+            resetTask = nil
+            didReset = false
         }
     }
 }

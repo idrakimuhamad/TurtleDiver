@@ -18,6 +18,9 @@ public enum MainWindowLayout {
     /// Expanded: dashboard with the stat cards, request table and log.
     public static let expandedWidth: CGFloat = 940
     public static let expandedHeight: CGFloat = 780
+    /// Minimum size for the full split-view control center.
+    public static let expandedMinimumWidth: CGFloat = 850
+    public static let expandedMinimumHeight: CGFloat = 620
 
     /// Space the window leaves around itself so it never fills the display
     /// edge to edge (menu bar, Dock, room to drag).

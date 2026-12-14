@@ -98,7 +98,7 @@ every VPN connect — no profile hand-editing required.
 
 `EngineController` is `@MainActor` and exposes `@Published` state
 (`engineRunning`, `httpPort`, `socks5Port`, `systemProxyOn`, `lastError`) that
-the dashboard binds to.
+the app's views bind to.
 
 ## Testing
 

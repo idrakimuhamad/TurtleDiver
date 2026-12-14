@@ -6,6 +6,8 @@
 	<string>TurtleDiver</string>
 	<key>CFBundleDisplayName</key>
 	<string>TurtleDiver</string>
+	<key>LSUIElement</key>
+	<true/>
 	<key>CFBundleIconFile</key>
 	<string></string>
 	<key>LSMinimumSystemVersion</key>

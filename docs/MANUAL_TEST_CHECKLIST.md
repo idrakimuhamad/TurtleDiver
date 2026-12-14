@@ -6,7 +6,7 @@ release.
 
 ## 0. Setup
 
-- [ ] `swift test` passes (485 tests green).
+- [ ] The full Swift test suite passes in an isolated test environment.
 - [ ] App builds and launches: Xcode ▶ or
       `xcodebuild -project VPNConnect.xcodeproj -scheme VPNConnect build`.
 
@@ -51,43 +51,45 @@ is the input).
       services: `security find-generic-password -s com.idraki.turtle.vpn` →
       `could not be found` — a reset is meant to be a reset.
 
-## 0b. Main window: compact ↔ expanded (1.4.0)
+## 0b. Menu bar popover (2.2.0)
 
-- [ ] Launch → the window opens **compact** (380×520 content): header with the
-      app icon + `TurtleDiver` + active-profile pill, status hero with session
-      timer when connected, Connect/Disconnect, the four switch rows
-      (Tunneling, Proxy Engine, Use as System Proxy, Debug Output) and
-      **Show Dashboard ⌄**.
-- [ ] Compact rows read as a list: the four switches share one right edge
-      (not ragged at each label's end), a hairline separates the rows, and the
-      rows fill the window with no dead band at the bottom.
-- [ ] Switch the engine ON while compact → the window expands (that is a user
-      action). Then relaunch with `useProxyEngine = true`: the engine starts
-      **without** expanding the window (a launch auto-start must not override
-      the state you left).
-- [ ] Click **Show Dashboard** → the *same* window animates to the expanded
-      dashboard (940×780) keeping its top edge and horizontal centre: switch
-      cards, Proxy Engine / Policy Health / Traffic cards, Recent Requests
-      table, Live Log (its default is *this session*, not "today").
-- [ ] **Hide Dashboard** returns to compact; the choice survives a relaunch
-      (`plutil -p ~/Library/Preferences/com.xvii.kurakura.vpn.plist \
-      | grep mainWindowDashboardExpanded`).
-- [ ] Open it manually, then connect/disconnect the VPN → the window does NOT
-      collapse on disconnect (a manual choice is not auto-corrected).
-- [ ] Resize the window by hand, then connect/disconnect → the frame is left
-      alone (only compact ↔ expanded and launch resize it).
-- [ ] On a small display (or with the window near a screen edge), expanding
-      stays on screen (clamped, never below the compact height).
-- [ ] Recent Requests: search box, All/Proxied/Direct/Rejected filter, Pause
-      freezes the table, Clear empties it, REJECT rows are tinted red.
-- [ ] Policy Health: every policy is listed with a coloured dot; **Test All**
-      fills the latency pills (green/amber/red) — and is greyed out while the
-      engine is off.
-- [ ] Traffic card with no bytes yet shows *No bytes transferred yet.* instead
-      of two full-width bars that look like traffic.
-- [ ] Live Log (debug output on, tunnel connected): `[SEND]` lines are purple,
-      `[HANDLER]` blue, stderr lines grey; a line containing *error* is red and
-      *warning* amber — colour follows the line, not the stream.
+- [ ] Launch → no main window appears; the app lives in the menu bar. A
+      left-click opens the popover (380×480): icon header, the five-pane icon
+      row (**Connection**, **Traffic**, **Routing**, **Devices**, **Logs**), a
+      pane title with a *… Settings* link on its right, the pane, and a footer
+      with **Settings** and **Quit**.
+- [ ] Click each icon in the pane row → the pane swaps in place with a short
+      crossfade (a plain fade under Reduce Motion); the popover never resizes
+      and the footer stays put.
+- [ ] Connection: status, host, the session timer when connected, the
+      Connect/Disconnect button and the **Profile** picker; switching profile
+      there is reflected in Settings.
+- [ ] Traffic: Sent/Received totals, the **Proxy Engine** switch with both
+      listening addresses once it runs, and the **System Proxy** switch disabled
+      (reading *Off*) while the engine is off.
+- [ ] Each pane's *… Settings* link opens Settings on the matching pane: *VPN
+      Settings* → VPN, *Traffic Settings* → Traffic, *Routing Settings* →
+      Routes, *Devices Settings* → Devices, *Logs Settings* → Logs.
+- [ ] Right-click the status item → the context menu opens instead of the
+      popover: the status row, the Remote Access row, Connect/Disconnect VPN,
+      Enable/Disable Proxy Engine (with a disabled *Listening — HTTP … · SOCKS
+      …* row while it runs), **Use as System Proxy** with a checkmark when on,
+      the Profile and Policy Group submenus, **Test Latency Now**, **Open
+      TurtleDiver**, **Settings…**, **Check Requirements…**, **Quit**.
+- [ ] The status item is tinted green connected, orange while connecting or
+      disconnecting, red on an error, and grey when disconnected with the engine
+      off; its tooltip names the VPN, engine and Remote Access state.
+- [ ] Switch panes, close and reopen the popover → the same pane is still
+      selected; quit and relaunch → it opens on **Connection**.
+- [ ] Recent Requests (Settings ▸ Traffic): search box, the
+      All/Proxied/Direct/Rejected filter, the pause button freezes the table,
+      **Clear** empties it, REJECT rows are tinted red.
+- [ ] Policy health (Settings ▸ Traffic): every policy is listed with a
+      coloured dot; **Test All** fills the latency pills and is disabled while
+      the engine is off.
+- [ ] Logs (popover or Settings): with debug output on, `[SEND]` lines are
+      purple, `[HANDLER]` blue and stderr grey; a line containing *error* is red
+      and *warning* amber — colour follows the line, not the stream.
 
 ## 0b2. Rule Sets (1.5.0)
 
@@ -128,10 +130,10 @@ is the input).
 - [ ] ⌘, opens Settings as a **sidebar-and-detail** window (860×620 content,
       min 800×560): searchable sidebar, pane title + description on the left of
       the detail, no push-navigation.
-- [ ] The sidebar groups are Connection (VPN, Profiles) / Proxy Engine
-      (Dashboard, Policies, Rules, Routing, Rule Sets) / Monitoring (History) /
-      Application (Appearance, Setup, Updates, Advanced); the footer shows the engine dot,
-      `v2.0.0` and the active profile.
+- [ ] The sidebar groups are TurtleDiver (Overview, Traffic, Routes, Profiles,
+      Devices, History, Logs) / Connection (VPN) / Application (Appearance,
+      Setup, Updates, Advanced); the footer shows the engine dot,
+      `v2.2.0` and the active profile.
 - [ ] The sidebar can hold its width: drag the divider as far left as it goes
       → it stops at the search field (the placeholder never clips to
       `Search setting:`) and the sidebar never disappears (see
@@ -161,8 +163,8 @@ is the input).
       (`2 proxies · 1 group · 35 rules`).
 - [ ] Machine values are never grouped or wrapped in `Optional(…)`: the HTTP
       listener reads `127.0.0.1:6152`, request hosts read `host:443`.
-- [ ] Deep links from the menu bar (Open Dashboard…) still land on the right
-      pane.
+- [ ] The menu bar's deep links (Settings…, Check Requirements…, the Remote
+      Access row, the update row, View ⌘1–⌘7) still land on the right pane.
 - [ ] Switching panes does not move the window chrome: the sidebar's search
       field and the pane title stay at the same height on every pane, including
       **Policies** (its pane used to demand 676 pt of height in a 620 pt
@@ -245,9 +247,10 @@ checks; the install half is § 0f.
 - [ ] The pane offers nothing it cannot do: on a build that is up to date
       there is no **Download** and no **Install** button anywhere in it, and on
       one that is not, every button in the pane is one of the rows in § 0f.
-- [ ] A newer release also appears twice more, and both open this pane: a row
-      under the status hero in the main window, and an **Update Available —
-      X…** item in the menu bar menu. Neither is present while up to date.
+- [ ] A newer release also appears three more places, and each opens this pane:
+      a row under the connection card on Overview, the same banner in the
+      popover's Connection pane, and an **Update Available — X…** item in the
+      status item's menu. None is present while up to date.
 - [ ] The check sends no credentials and no machine facts: it is one GET to
       `api.github.com/repos/idrakimuhamad/TurtleDiver/releases/latest`.
 
@@ -332,7 +335,7 @@ release than the installed build, which means a scratch build or a bumped
 
 ## 2. Engine + rules
 
-- [ ] Main window → **Proxy Engine** ON (or Settings → Dashboard) → the engine
+- [ ] Overview → **Proxy Engine** ON (or Settings ▸ Traffic) → the engine
       card shows Running with ports; listeners respond:
       `curl -x http://127.0.0.1:6152 http://cp.cloudflare.com/generate_204 -I`
 - [ ] SOCKS5: `curl -x socks5h://127.0.0.1:6153 https://www.apple.com -I`
@@ -367,7 +370,7 @@ release than the installed build, which means a scratch build or a bumped
 
 ## 2b. Request details (2.0.0)
 
-Requires the engine ON and Settings → Dashboard → *Record request details* ON
+Requires the engine ON and Settings ▸ Traffic → *Record request details* ON
 (the default). Details are **memory only** — they are never written to
 `vpn.log`.
 
@@ -380,7 +383,7 @@ Requires the engine ON and Settings → Dashboard → *Record request details* O
 - [ ] Redaction: repeat with `-H 'Cookie: secret=abc123'` → the header reads
       `•••• (16 chars)`, and the value is nowhere:
       `grep -c abc123 ~/Library/Logs/TurtleDiver/vpn.log` → `0`.
-- [ ] Settings → Dashboard → **Show sensitive header values** ON, repeat the
+- [ ] Settings ▸ Traffic → **Show sensitive header values** ON, repeat the
       curl → the cookie now reads `secret=abc123`. Turn it back off: only
       captures made while it was on ever held the value.
 - [ ] **Record request details** OFF → new rows still appear (host, rule,
@@ -408,7 +411,7 @@ Requires the engine ON and Settings → Dashboard → *Record request details* O
 ## 2d. Share with a device
 
 Requires the engine ON, the **VPN connected**, macOS **Local Network** permission
-(asked on first bind), and **Dashboard ▸ Share with a device** ON. The shared
+(asked on first bind), and **Devices ▸ Share with a device** ON. The shared
 listener is the HTTP one, on the Mac's LAN address and the port the running HTTP
 listener uses (`6152` by default); SOCKS5 is never shared. Run the device-side
 curls from the phone or another
@@ -426,20 +429,20 @@ machine — the Mac reaching its own LAN address over loopback is exempt.
       Browse to a site → it loads through the engine. Equivalent from another
       machine: `curl -x http://turtle:<password>@192.168.1.20:6152
       http://cp.cloudflare.com/generate_204 -i` → `204`. Open that row in the
-      dashboard: the sheet's **General** section shows a **Client** row with the
+      Traffic pane: the sheet's **General** section shows a **Client** row with the
       device's address (`192.168.1.50`), and `~/Library/Logs/TurtleDiver/vpn.log`
       does **not** contain that address (details stay in memory).
 - [ ] **Allow path (Android, no auth fields).** On the phone: Wi-Fi ▸ the network
       ▸ *Edit* ▸ *Advanced options* ▸ *Proxy* ▸ *Manual*, hostname the Mac's LAN
       address, port `6152` (there is no username/password field). Open a page →
-      it fails once; the Mac's dashboard lists the refused address with an
+      it fails once; the Mac's **Devices** pane lists the refused address with an
       **Allow** button. Press **Allow** → the page loads on the next try, with no
       password typed anywhere.
 - [ ] **407 for an unknown device.** From another machine, with neither an
       allowed address nor credentials: `curl -x http://192.168.1.20:6152
       http://cp.cloudflare.com/generate_204 -i` → `407 Proxy Authentication
       Required` and a `Proxy-Authenticate: Basic realm="TurtleDiver"` header.
-      The refused address then shows in the dashboard with **Allow** (at most 20
+      The refused address then shows in **Devices** with **Allow** (at most 20
       are remembered).
 - [ ] **The credential is not forwarded.** With a plain-HTTP origin you control,
       send a request through the shared proxy carrying
@@ -467,11 +470,11 @@ machine — the Mac reaching its own LAN address over loopback is exempt.
       `Proxy-Authorization` header.
 - [ ] **A disconnected tunnel stops sharing.** Disconnect the VPN → the LAN
       listener disappears (`lsof -nP -iTCP:6152` back to loopback only), the
-      dashboard shows sharing stopped, and the phone's proxy stops routing.
+      **Devices** pane shows sharing stopped, and the phone's proxy stops routing.
       Reconnect → it comes back. During an openconnect **reconnect** the listener
       may stay up for a moment rather than dropping the device mid-handshake.
 - [ ] **A Wi-Fi change rebinds.** Join a different Wi-Fi network (a new LAN
-      address) → within a moment the dashboard shows the new address and
+      address) → within a moment **Devices** shows the new address and
       `lsof -nP -iTCP:6152` shows the listener on it. The phone, still pointed at
       the *old* address, stops routing until it is repointed.
 - [ ] **Regenerate invalidates the old password.** With a device working on
@@ -493,8 +496,8 @@ machine — the Mac reaching its own LAN address over loopback is exempt.
 - [ ] Policies → Add Proxy (socks5 127.0.0.1 with a local fake, or any real
       server): saved without password text in the `.conf` (password only in
       Keychain).
-- [ ] Create a `select` group with 2 members → Dashboard shows the override
-      picker; switching persists across app restarts.
+- [ ] Create a `select` group with 2 members → the Traffic pane shows the
+      override picker; switching persists across app restarts.
 - [ ] Create a `url-test` group with the fake proxies → Test All measures and
       badges update; the lowest-latency member is used.
 - [ ] `fallback` group: kill the first member's server → traffic moves to the
@@ -504,10 +507,9 @@ machine — the Mac reaching its own LAN address over loopback is exempt.
 
 - [ ] Pre-state: note current proxy settings per service
       (`networksetup -getwebproxy "Wi-Fi"` etc.).
-- [ ] Dashboard → Use as System Proxy ON (main window switch or Settings →
-      Dashboard) → `scutil --proxy` shows HTTP/HTTPS/
-      SOCKS 127.0.0.1 with the engine ports; bypass domains match the
-      profile's skip-proxy.
+- [ ] Overview (or the popover's Traffic pane) → Use as System Proxy ON →
+      `scutil --proxy` shows HTTP/HTTPS/SOCKS 127.0.0.1 with the engine ports;
+      bypass domains match the profile's skip-proxy.
 - [ ] All enabled services configured (check Ethernet too if present);
       disabled services untouched.
 - [ ] Browser honors the proxy (request rows appear for its traffic).
@@ -528,11 +530,12 @@ machine — the Mac reaching its own LAN address over loopback is exempt.
 
 ## 6. Menu bar
 
-- [ ] Status item shows the engine state (icon variant / tint).
+- [ ] Status item is tinted by connection state (green connected, orange busy,
+      red error, grey idle with the engine off).
 - [ ] Menu: Connect/Disconnect VPN (state-correct), Enable/Disable Proxy
       Engine, Profile submenu with checkmark on active, Policy Groups submenu
-      per select group with checkmark, Test Latency Now, Open Dashboard…
-      (deep-links into Settings → Dashboard), Settings…, Quit.
+      per select group with checkmark, Test Latency Now, Open TurtleDiver (the
+      popover), Settings…, Check Requirements…, Quit.
 - [ ] Switching profile from the menu bar updates Rules/Policies views and the
       engine hot-swaps (request log keeps working).
 

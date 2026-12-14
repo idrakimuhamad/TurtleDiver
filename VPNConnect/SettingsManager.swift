@@ -96,10 +96,15 @@ class SettingsManager: ObservableObject, @unchecked Sendable {
         static let recordRequestDetails = "recordRequestDetails"
         static let revealSensitiveHeaders = "revealSensitiveHeaders"
         static let settingsPane = "settingsPane"
+        static let mainSection = "mainSection"
+        static let remoteAccessEnabled = "remoteAccessEnabled"
+        static let remoteRouterWithdrawalOwed = "remoteRouterWithdrawalOwed"
         static let ruleSetAutoRefresh = "ruleSetAutoRefresh"
         static let updatesCheckEnabled = "updatesCheckEnabled"
         static let shareWithDevice = "shareWithDevice"
         static let shareAllowedClients = "shareAllowedClients"
+        static let tailscaleExitNode = "tailscaleExitNode"
+        static let tailscaleExitNodeWithdrawalOwed = "tailscaleExitNodeWithdrawalOwed"
         static let askpassHelperRequirement = AskpassSetup.defaultsKey
     }
 
@@ -169,11 +174,16 @@ class SettingsManager: ObservableObject, @unchecked Sendable {
     ///
     /// Order matters: `isResetting` goes up first so any observer that runs as a
     /// side effect of `shareWithDevice` changing already sees the gate closed.
+    /// The exit-node switch is part of the preference wipe too, so it is turned
+    /// off here — a reset must not leave the Mac advertised as an exit node. The
+    /// controller's reset hook withdraws the offer itself.
     @MainActor
     func beginReset() {
         isResetting = true
         shareWithDevice = false
         shareAllowedClients = []
+        tailscaleExitNode = false
+        remoteAccessEnabled = false
         onResetBegan?()
     }
 
@@ -202,8 +212,17 @@ class SettingsManager: ObservableObject, @unchecked Sendable {
         // 4. Wipe persisted state. The domain comes from the same value as the
         //    store, so this is the suite the manager was built on — never the
         //    app's own preferences when the manager is a test's.
+        //    The exit-node debt marker is the one exception: a reset must not
+        //    forget that a withdrawal may still be owed.
+        //    The remote-router withdrawal marker is preserved for the same
+        //    reason: the reset turns the feature off, and a teardown that could
+        //    not withdraw the advertised routes leaves the next launch owing it.
+        let exitNodeDebt = exitNodeWithdrawalOwed
+        let remoteRouterDebt = remoteRouterWithdrawalOwed
         defaults.removePersistentDomain(forName: preferences.domain)
         defaults.synchronize()
+        if exitNodeDebt { exitNodeWithdrawalOwed = true }
+        if remoteRouterDebt { remoteRouterWithdrawalOwed = true }
 
         // 5. Every service this app has written to, not just the current one: a
         //    credential left behind under an older bundle identifier would make
@@ -335,6 +354,58 @@ class SettingsManager: ObservableObject, @unchecked Sendable {
         didSet { defaults.set(shareAllowedClients, forKey: Keys.shareAllowedClients) }
     }
 
+    /// "Use this Mac as an exit node while the VPN is connected": while the
+    /// switch is on, Tailscale is installed and running, and the VPN is
+    /// connected, the app offers the Mac as a Tailscale exit node and withdraws
+    /// the offer when any of those stops holding.
+    ///
+    /// Off by default, and deliberately not coupled to "Share with a device":
+    /// it does not open a proxy listener, it changes a machine-wide Tailscale
+    /// setting. Advertising an exit node offers *every* device on the tailnet a
+    /// route through this Mac, so it has to be something the user asks for.
+    @Published var tailscaleExitNode: Bool = false {
+        didSet { defaults.set(tailscaleExitNode, forKey: Keys.tailscaleExitNode) }
+    }
+
+    /// Durable marker: this app has issued an exit-node change and has not yet
+    /// seen a successful withdrawal. Written before a command and cleared only
+    /// by a successful `--advertise-exit-node=false`, so a crash or a refusal
+    /// leaves the next launch knowing it must withdraw.
+    ///
+    /// Deliberately not `@Published`: it is controller bookkeeping, not a
+    /// user-facing preference, and a reset must preserve it (see
+    /// ``resetAllSettings()``).
+    var exitNodeWithdrawalOwed: Bool {
+        get { defaults.bool(forKey: Keys.tailscaleExitNodeWithdrawalOwed) }
+        set { defaults.set(newValue, forKey: Keys.tailscaleExitNodeWithdrawalOwed) }
+    }
+
+    /// A durable marker: the remote router has advertised routes this app has
+    /// not yet withdrawn. Written before every `set --advertise-routes=…` and
+    /// cleared only by a successful withdrawal, so a crash or a refused command
+    /// leaves the next launch knowing it must withdraw before advertising.
+    ///
+    /// Not `@Published`: controller bookkeeping, not a user preference, and a
+    /// reset must preserve it (see ``resetAllSettings()``).
+    var remoteRouterWithdrawalOwed: Bool {
+        get { defaults.bool(forKey: Keys.remoteRouterWithdrawalOwed) }
+        set { defaults.set(newValue, forKey: Keys.remoteRouterWithdrawalOwed) }
+    }
+
+    /// Opt-in "Remote Access": keep a userspace Tailscale subnet router running
+    /// so the owner's phone can reach the split-tunnel targets through this
+    /// Mac's VPN. Off by default — it advertises routes into the tailnet and
+    /// runs a second Tailscale daemon, so it is a thing the user asks for.
+    @Published var remoteAccessEnabled: Bool = false {
+        didSet { defaults.set(remoteAccessEnabled, forKey: Keys.remoteAccessEnabled) }
+    }
+
+    /// Which top-level section the main window shows (raw `MainSection`). Kept
+    /// here rather than in the view so the window reopens where it was.
+    @Published var mainSection: String = "" {
+        didSet { defaults.set(mainSection, forKey: Keys.mainSection) }
+    }
+
     /// Main-window presentation state: `false` = compact controls only,
     /// `true` = the expanded dashboard. Persisted so the window reopens the way
     /// the user left it — the window itself sizes from this in `AppDelegate`.
@@ -442,6 +513,8 @@ class SettingsManager: ObservableObject, @unchecked Sendable {
         useProxyEngine = defaults.bool(forKey: Keys.useProxyEngine)
         dashboardExpanded = defaults.bool(forKey: Keys.dashboardExpanded)
         settingsPane = defaults.string(forKey: Keys.settingsPane) ?? SettingsCatalog.defaultRoute.rawValue
+        mainSection = defaults.string(forKey: Keys.mainSection) ?? ""
+        remoteAccessEnabled = defaults.bool(forKey: Keys.remoteAccessEnabled)
         ruleSetAutoRefresh = defaults.bool(forKey: Keys.ruleSetAutoRefresh)
         // Same reasoning as `recordRequestDetails` below: the key is absent on
         // every install that predates it, and `bool(forKey:)` cannot tell that
@@ -454,6 +527,7 @@ class SettingsManager: ObservableObject, @unchecked Sendable {
         revealSensitiveHeaders = defaults.bool(forKey: Keys.revealSensitiveHeaders)
         shareWithDevice = defaults.bool(forKey: Keys.shareWithDevice)
         shareAllowedClients = defaults.stringArray(forKey: Keys.shareAllowedClients) ?? []
+        tailscaleExitNode = defaults.bool(forKey: Keys.tailscaleExitNode)
         
         // Load theme
         if let raw = defaults.string(forKey: "appTheme"), let t = AppTheme(rawValue: raw) {

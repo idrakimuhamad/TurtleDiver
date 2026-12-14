@@ -47,8 +47,8 @@ client ──▶ listener (HTTP / SOCKS5)
 
 Every request (including rejections and failures) lands in the `RequestLog`
 ring buffer (last 1000) with host, port, matched rule, policy, byte counts,
-duration, and error text — the dashboard renders it. The newest 200
-entries also carry a **request detail** (see below), which the dashboard's row
+duration, and error text — the **Traffic** pane renders it. The newest 200
+entries also carry a **request detail** (see below), which that pane's row
 sheet renders.
 
 ## HTTP listener
@@ -65,7 +65,7 @@ sheet renders.
 
 ## Sharing with a device
 
-Off by default, behind the **Share with a device** switch on the Dashboard
+Off by default, behind the **Share with a device** switch on **Devices**
 (`shareWithDevice`). It exists to let one phone or tablet use the tunnel the Mac
 already holds without installing a profile, a certificate or an app on the
 phone. It binds a second HTTP listener; the loopback listener is unchanged.
@@ -96,9 +96,9 @@ phone. It binds a second HTTP listener; the loopback listener is unchanged.
   sharing off, clears the allowed addresses and deletes the share password.
 - **Refusals show up in the UI.** A device that is refused and is not on the
   list is remembered in memory (at most 20 addresses) and offered in the
-  dashboard with an **Allow** button — the fast path for Android, whose manual
-  proxy screen has no username or password fields, so the first request is
-  refused and then allowed from the Mac.
+  **Devices** pane with an **Allow** button — the fast path for Android, whose
+  manual proxy screen has no username or password fields, so the first request
+  is refused and then allowed from the Mac.
 - **PAC for devices that follow rules.** The shared listener also serves a
   generated PAC at `http://<lan-ip>:<port>/<token>/proxy.pac`, where `<token>` is
   the first 24 hex characters of `SHA256("turtlediver-pac:" + sharePassword)`.
@@ -107,8 +107,8 @@ phone. It binds a second HTTP listener; the loopback listener is unchanged.
   the credentials are reset. The PAC URL (origin-form or absolute-form) is
   answered before the `407` gate and is never recorded in the request log, so a
   phone's automatic fetch — and the token in it — leaves no trace in the
-  dashboard. Every other path still requires access, and the loopback listener
-  never serves a PAC.
+  **Traffic** pane. Every other path still requires access, and the loopback
+  listener never serves a PAC.
 - **What the PAC decides.** The document is generated per fetch from the
   engine's current expanded rules and policy selections, so an edit is live on
   the device's next fetch. The tunnel mode is explicit: **full tunnel** (Standard
@@ -383,14 +383,14 @@ rendered"), and `DebugLogParser`, which splits the raw
 classifies severity **from the content** (`[SEND]`, *error*, *warning*) rather
 than by stream — openconnect writes ordinary progress to stderr, so colouring
 by stream would paint the whole log amber. The colour mapping itself lives in
-the view (`MainView.logTagColor`/`logBodyColor`).
+the view (`OverviewView.logTagColor`/`logBodyColor`).
 
 `Tests/TurtleDiverAppTests/EngineTogglePersistenceTests.swift` (13 tests) covers
 the app-side glue: it compiles `EngineController`/`SettingsManager`/`VPNManager`
-into a `TurtleDiverAppGlue` target and asserts that the Dashboard/menu engine
-toggle persists `useProxyEngine`, that a fresh controller auto-starts from it,
-and that starting the engine publishes the policy list immediately (the
-Policy Health card used to come up empty until the first reload). It also pins
+into a `TurtleDiverAppGlue` target and asserts that the engine toggle in the app
+persists `useProxyEngine`, that a fresh controller auto-starts from it, and that
+starting the engine publishes the policy list immediately (the Policy Health
+card used to come up empty until the first reload). It also pins
 profile isolation (building a controller never initialises
 `ProfileManager.shared`), that the vpn-slice overlay is handed to the engine
 without touching the file or backups and precedes an earlier matching rule,
@@ -453,7 +453,7 @@ which used to run inline on the main thread and froze the UI for seconds.
 `setSystemProxyEnabled(_:)` is now async and performs all of that work on a
 background queue (`systemProxyBusy` drives a spinner and disables the toggle),
 and the status-bar menu exposes the same switch as a checkable item so it can be
-reached without opening the Dashboard.
+reached without opening Settings.
 
 Because CFNetwork prefers a PAC over explicit proxies, `SystemProxyManager`
 also captures `-getautoproxyurl` in its snapshot, emits

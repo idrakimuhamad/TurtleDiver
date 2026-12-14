@@ -326,8 +326,8 @@ enum HTTPRequestRouter {
 
 // MARK: - Access policy
 
-/// Access policy enforced by a shared (LAN) listener. Absent on the loopback
-/// listener, which is unauthenticated by design.
+/// Access policy enforced by a shared listener (LAN or tailnet). Absent on the
+/// loopback listener, which is unauthenticated by design.
 struct ProxyAccessPolicy: Equatable, Sendable {
     var username: String
     var password: String
@@ -387,15 +387,24 @@ final class HTTPProxyServer: @unchecked Sendable {
     private var pendingClientFDs: Set<Int32> = []
 
     /// `nil` on the unauthenticated loopback listener; set for the shared (LAN)
-    /// listener. Swapped in place by `updateAccessPolicy`, never rebound.
+    /// and tailnet listeners. Swapped in place by `updateAccessPolicy`, never
+    /// rebound.
     private var accessPolicy: ProxyAccessPolicy?
-    /// Called when a request is refused for want of valid credentials. Only the
-    /// shared listener sets it.
+    /// Called when a request on a shared listener is refused: for want of valid
+    /// credentials on the LAN listener, or for want of the Mac owner's tailnet
+    /// identity on the tailnet listener. Only those listeners set it.
     private let onRefusedClient: (@Sendable (String) -> Void)?
     /// Builds the PAC document for the shared listener. `nil` on the loopback
     /// listener, which never serves one. Weakly captured by the engine, so it
     /// cannot outlive its state.
     private let pacProvider: (@Sendable () -> String?)?
+    /// Tailnet-only admission and the only authorization for a tailnet
+    /// listener: when set, a peer is served only when this returns true for its
+    /// captured address, regardless of the allow-list or Basic credentials.
+    /// Consulted on an io queue, so it must be thread-safe and must not block for
+    /// long. `nil` on the loopback and LAN listeners, whose admission is
+    /// unchanged.
+    private let admitPeer: (@Sendable (String) -> Bool)?
     /// Relays this listener started, so its teardown closes exactly them and
     /// leaves relays owned by another listener on the shared registry alone.
     private var liveRelays: [ObjectIdentifier: RelayConnection] = [:]
@@ -416,7 +425,8 @@ final class HTTPProxyServer: @unchecked Sendable {
         ioQueues: [DispatchQueue]? = nil,
         accessPolicy: ProxyAccessPolicy? = nil,
         onRefusedClient: (@Sendable (String) -> Void)? = nil,
-        pacProvider: (@Sendable () -> String?)? = nil
+        pacProvider: (@Sendable () -> String?)? = nil,
+        admitPeer: (@Sendable (String) -> Bool)? = nil
     ) {
         self.matcher = matcher
         self.policyStore = policyStore
@@ -426,6 +436,7 @@ final class HTTPProxyServer: @unchecked Sendable {
         self.accessPolicy = accessPolicy
         self.onRefusedClient = onRefusedClient
         self.pacProvider = pacProvider
+        self.admitPeer = admitPeer
         // Small round-robin pool keeps independent connections off one queue.
         self.ioQueues = ioQueues ?? (0..<4).map {
             DispatchQueue(label: "com.turtlediver.engine.http.io\($0)", qos: .userInitiated)
@@ -680,10 +691,13 @@ final class HTTPProxyServer: @unchecked Sendable {
             return
         }
 
-        // Shared (LAN) listener: the peer must be an allow-listed address or
-        // present valid Proxy-Authorization. Judged once, right after the head
-        // is parsed and before any CONNECT/forward branching, so no destination
-        // is contacted for an unauthenticated client.
+        // Shared (LAN/tailnet) listener. A tailnet listener admits on ownership
+        // alone: when the caller supplied `admitPeer`, its verdict is the whole
+        // authorization, so an allow-listed address or valid Basic credentials
+        // cannot widen access beyond the owner's tailnet. The LAN listener (no
+        // `admitPeer`) keeps address-or-Basic admission. Judged once, right
+        // after the head is parsed and before any CONNECT/forward branching, so
+        // no destination is contacted for an unauthenticated client.
         let policy = lock.withLock { accessPolicy }
         if let policy {
             // PAC fetch: the token path, answered *before* the credential
@@ -694,7 +708,9 @@ final class HTTPProxyServer: @unchecked Sendable {
             // then to the usual 400. Both origin-form and absolute-form are
             // recognised so a proxy-style request for the PAC URL is served
             // here too — and never reaches the request log, where the token
-            // would otherwise be recorded.
+            // would otherwise be recorded. This stays token-only on the tailnet
+            // listener as well: the endpoint answers with routing config and
+            // forwards nothing.
             let pacPath = "/\(SharePACGenerator.token(password: policy.password))/proxy.pac"
             if let path = Self.requestPath(head: head),
                Self.constantTimeEquals(path, pacPath) {
@@ -711,11 +727,21 @@ final class HTTPProxyServer: @unchecked Sendable {
                 return
             }
 
-            let admittedByAddress = clientAddress.map { policy.allowedClients.contains($0) } ?? false
-            let admittedByCredentials = Self.credentialsMatch(head: head, policy: policy)
-            if !admittedByAddress && !admittedByCredentials {
-                refuseClient(clientFD: clientFD, address: clientAddress)
-                return
+            if let admitPeer {
+                // A peer whose address could not be captured cannot be proven
+                // to be the owner, so it fails closed.
+                let isOwner = clientAddress.map { admitPeer($0) } ?? false
+                if !isOwner {
+                    refuseTailnetPeer(clientFD: clientFD, address: clientAddress)
+                    return
+                }
+            } else {
+                let admittedByAddress = clientAddress.map { policy.allowedClients.contains($0) } ?? false
+                let admittedByCredentials = Self.credentialsMatch(head: head, policy: policy)
+                if !admittedByAddress && !admittedByCredentials {
+                    refuseClient(clientFD: clientFD, address: clientAddress)
+                    return
+                }
             }
         }
         // Only the shared listener has a client worth naming; on the loopback
@@ -1173,6 +1199,25 @@ final class HTTPProxyServer: @unchecked Sendable {
             + "Proxy-Authenticate: Basic realm=\"TurtleDiver\"\r\n"
             + "Content-Length: 0\r\nConnection: close\r\n\r\n"
         _ = try? TCPClient.sendAll(fd: clientFD, Array(response.utf8), timeoutSeconds: 5)
+        TCPClient.closeSocket(clientFD)
+        if let address { onRefusedClient?(address) }
+    }
+
+    /// Answers a peer the tailnet ownership check refused with `403` and closes.
+    /// No `Proxy-Authenticate`: the peer is not short of credentials, and a phone
+    /// that saw a challenge would prompt for a password that can never work. The
+    /// peer is still reported, so the Dashboard can explain the refusal instead
+    /// of offering an Allow button that could not help.
+    private func refuseTailnetPeer(clientFD: Int32, address: String?) {
+        guard takePending(clientFD) else {
+            TCPClient.closeSocket(clientFD)
+            return
+        }
+        let body = Array("this device is not signed in to the Mac owner's Tailscale account".utf8)
+        let response = "HTTP/1.1 403 Forbidden\r\n"
+            + "Content-Type: text/plain; charset=utf-8\r\n"
+            + "Content-Length: \(body.count)\r\nConnection: close\r\n\r\n"
+        _ = try? TCPClient.sendAll(fd: clientFD, Array(response.utf8) + body, timeoutSeconds: 5)
         TCPClient.closeSocket(clientFD)
         if let address { onRefusedClient?(address) }
     }

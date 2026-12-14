@@ -91,33 +91,27 @@ final class SystemProxyIntentTests: XCTestCase {
     private struct Harness {
         let controller: EngineController
         let manager: ProfileManager
+        let settings: SettingsManager
+        let secrets: InMemorySecrets
         let runner: SystemProxyTestRunner
         let systemProxy: SystemProxyManager
         let directory: URL
     }
 
-    /// The suite drives `EngineController`, which reads the engine on/off flag
-    /// from the shared `SettingsManager` (backed by the real `UserDefaults`).
-    /// Flip it off for the duration so no test inherits the user's setting, and
-    /// restore it afterwards so running tests never changes app state.
-    private var originalEngineEnabled = false
-
-    override func setUp() async throws {
-        originalEngineEnabled = SettingsManager.shared.useProxyEngine
-        SettingsManager.shared.useProxyEngine = false
-    }
-
-    override func tearDown() async throws {
-        SettingsManager.shared.useProxyEngine = originalEngineEnabled
-    }
-
-    /// Throwaway profile directory, `UserDefaults` suite and recording runner —
-    /// the tests never touch the user's profile, system proxy or real ports.
+    /// Throwaway profile directory, `UserDefaults` suite, in-memory secret store
+    /// and recording runner — the tests never touch the user's profile, real
+    /// preferences, Keychain, system proxy or real ports. The controller gets
+    /// its own manager instead of `SettingsManager.shared`, so the engine on/off
+    /// flag lives in the suite and a test cannot inherit (or change) the user's
+    /// setting.
     private func makeHarness(httpPort: Int, socksPort: Int) -> Harness {
         let suiteName = "turtlediver.sysproxy.intent.tests.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suiteName)!
         defaults.removePersistentDomain(forName: suiteName)
         addTeardownBlock { defaults.removePersistentDomain(forName: suiteName) }
+
+        let secrets = InMemorySecrets()
+        let settings = SettingsManager(preferences: .suite(suiteName), secrets: secrets)
 
         let directory = URL(fileURLWithPath: NSTemporaryDirectory())
             .appendingPathComponent("sysproxyintent-\(UUID().uuidString)", isDirectory: true)
@@ -137,12 +131,15 @@ final class SystemProxyIntentTests: XCTestCase {
             snapshotURL: directory.appendingPathComponent("proxy-snapshot.json")
         )
         let controller = EngineController(
-            profileManager: manager, settings: .shared, systemProxy: systemProxy,
-            tunnel: StubTunnelStatus()
+            profileManager: manager, settings: settings, systemProxy: systemProxy,
+            secrets: secrets, tunnel: StubTunnelStatus(),
+            tailscaleCLIPath: { nil }
         )
         return Harness(
             controller: controller,
             manager: manager,
+            settings: settings,
+            secrets: secrets,
             runner: runner,
             systemProxy: systemProxy,
             directory: directory
@@ -211,7 +208,7 @@ final class SystemProxyIntentTests: XCTestCase {
             ProfileRule(type: .ipCIDR, value: "172.30.0.0/12", policy: "DIRECT"),
             at: 0
         )
-        h.manager.saveAndActivate(profile)
+        _ = h.manager.saveAndActivate(profile)
 
         // handleProfileChange() is driven by the profile-change bridge.
         let applied = expectation(description: "profile change handled")
@@ -277,9 +274,11 @@ final class SystemProxyIntentTests: XCTestCase {
         // Same profile directory, defaults and snapshot = a relaunch.
         let relaunched = EngineController(
             profileManager: h.manager,
-            settings: .shared,
+            settings: h.settings,
             systemProxy: h.systemProxy,
-            tunnel: StubTunnelStatus()
+            secrets: h.secrets,
+            tunnel: StubTunnelStatus(),
+            tailscaleCLIPath: { nil }
         )
         if !relaunched.engineRunning { relaunched.startEngine() }
         XCTAssertTrue(relaunched.engineRunning, relaunched.lastError ?? "")

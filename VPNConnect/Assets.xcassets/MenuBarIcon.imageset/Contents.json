@@ -1,22 +1,8 @@
 {
   "images" : [
     {
-      "size" : "18x18",
-      "idiom" : "mac",
-      "filename" : "MenuBarIcon_1x.png",
-      "scale" : "1x"
-    },
-    {
-      "size" : "18x18",
-      "idiom" : "mac",
-      "filename" : "MenuBarIcon_2x.png",
-      "scale" : "2x"
-    },
-    {
-      "size" : "18x18",
-      "idiom" : "mac",
-      "filename" : "MenuBarIcon_3x.png",
-      "scale" : "3x"
+      "idiom" : "universal",
+      "filename" : "MenuBarIcon.svg"
     }
   ],
   "info" : {
@@ -24,6 +10,7 @@
     "author" : "xcode"
   },
   "properties" : {
+    "preserve-vector-representation" : true,
     "template-rendering-intent" : "template"
   }
 }

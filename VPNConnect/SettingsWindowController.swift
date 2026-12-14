@@ -7,13 +7,15 @@ class SettingsWindowController: NSWindowController, NSWindowDelegate {
 
     /// Route to select on the next `showWindow` (menu bar deep links).
     var pendingRoute: SettingsRoute?
+    private var navigation: SettingsNavigationModel!
 
     /// Wide enough for the sidebar plus a comfortable form column; the Rules
     /// and Policies tables want the room.
     private static let defaultSize = NSSize(width: 860, height: 620)
 
     convenience init() {
-        let settingsView = SettingsView()
+        let navigation = SettingsNavigationModel()
+        let settingsView = SettingsView(navigation: navigation)
         let hostingController = NSHostingController(rootView: settingsView)
         
         let window = NSWindow(contentViewController: hostingController)
@@ -25,20 +27,13 @@ class SettingsWindowController: NSWindowController, NSWindowDelegate {
         window.center()
         
         self.init(window: window)
+        self.navigation = navigation
         window.delegate = self
     }
     
     override func showWindow(_ sender: Any?) {
-        // The hosting controller is only rebuilt for a deep link. A deep link
-        // needs a freshly built view — @State survives a `rootView` swap, so
-        // swapping the view value alone would keep the old selection — while an
-        // ordinary reopen should keep the pane (and its scroll position) as the
-        // user left it. Rebuilding also re-applies the view's fitting size, so
-        // the current size is carried over.
         if let route = pendingRoute {
-            let contentSize = window?.contentView?.frame.size ?? Self.defaultSize
-            window?.contentViewController = NSHostingController(rootView: SettingsView(initialRoute: route))
-            window?.setContentSize(contentSize)
+            navigation.navigate(to: route)
         }
         pendingRoute = nil
         window?.title = "Settings"

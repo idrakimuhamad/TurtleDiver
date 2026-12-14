@@ -18,15 +18,11 @@ struct PoliciesView: View {
         List {
             proxiesSection
             groupsSection
+            selectGroupOverridesSection
         }
         .toolbar {
             ToolbarItem(placement: .primaryAction) {
-                Button {
-                    controller.engine.policyStore.testAllPolicies()
-                } label: {
-                    Label("Test All", systemImage: "bolt.horizontal")
-                }
-                .help("Measure latency for every proxy (Test URL from profile)")
+                PolicyTestAllButton()
             }
         }
         .onAppear { load() }
@@ -38,6 +34,25 @@ struct PoliciesView: View {
         .sheet(item: $editingGroup) { group in
             GroupEditorSheet(group: group, allPolicyNames: manager.activeProfile.allPolicyNames) { updated in
                 upsertGroup(updated)
+            }
+        }
+    }
+
+    /// Runtime choices for select groups; unlike the group editor, these do
+    /// not change the profile and take effect immediately.
+    private var selectGroupOverridesSection: some View {
+        let groups = manager.activeProfile.groups.filter { $0.type == .select }
+        return Section("Active selections") {
+            if groups.isEmpty {
+                Text("No select groups in this profile.").foregroundStyle(.secondary)
+            }
+            ForEach(groups) { group in
+                Picker(group.name, selection: Binding(
+                    get: { controller.engine.policyStore.selection(forGroup: group.name) ?? group.policies.first ?? BuiltinPolicy.direct.rawValue },
+                    set: { controller.engine.policyStore.setSelection($0, forGroup: group.name) }
+                )) {
+                    ForEach(group.policies, id: \.self) { Text($0).tag($0) }
+                }
             }
         }
     }
@@ -238,6 +253,102 @@ struct PoliciesView: View {
         var n = 1
         while groups.contains(where: { $0.name == "Group \(n)" }) { n += 1 }
         return "Group \(n)"
+    }
+}
+
+@MainActor
+final class PolicyTestFeedback: ObservableObject {
+    static let shared = PolicyTestFeedback()
+    @Published private(set) var isRunning = false
+    @Published private(set) var message: String?
+    private var runID = UUID()
+    private var profileName = ProfileManager.shared.activeProfile.name
+    private var resetTask: Task<Void, Never>?
+
+    func profileChanged(to name: String) {
+        guard profileName != name else { return }
+        profileName = name
+        runID = UUID()
+        isRunning = false
+        message = nil
+        resetTask?.cancel()
+    }
+
+    func run() {
+        let profile = ProfileManager.shared.activeProfile
+        profileChanged(to: profile.name)
+        guard !isRunning else { return }
+        guard !profile.proxies.isEmpty else {
+            message = "No proxies to test"
+            clearMessageLater()
+            return
+        }
+        isRunning = true
+        message = nil
+        let id = UUID()
+        runID = id
+        let store = EngineController.shared.engine.policyStore
+        store.testAllPolicies {
+            Task { @MainActor in
+                guard self.runID == id else { return }
+                let current = ProfileManager.shared.activeProfile
+                guard current.name == profile.name, current.proxies == profile.proxies else {
+                    self.isRunning = false
+                    self.message = nil
+                    return
+                }
+                self.isRunning = false
+                self.message = "Tests finished"
+                self.clearMessageLater()
+            }
+        }
+    }
+
+    private func clearMessageLater() {
+        resetTask?.cancel()
+        resetTask = Task { @MainActor in
+            try? await Task.sleep(for: .seconds(2))
+            guard !Task.isCancelled else { return }
+            message = nil
+        }
+    }
+}
+
+struct PolicyTestAllButton: View {
+    @ObservedObject private var feedback = PolicyTestFeedback.shared
+    @ObservedObject private var profileBridge = ProfileModelBridge.shared
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        Button(action: feedback.run) {
+            HStack(spacing: 6) {
+                Group {
+                    if feedback.isRunning && !reduceMotion {
+                        ProgressView().controlSize(.small)
+                    } else {
+                        Image(systemName: "bolt.horizontal")
+                    }
+                }
+                .frame(width: 16, height: 16).accessibilityHidden(true)
+                ZStack(alignment: .leading) {
+                    Text("No proxies to test").hidden().fixedSize().accessibilityHidden(true)
+                    Text(displayTitle)
+                }
+            }
+        }
+        .disabled(feedback.isRunning)
+        .accessibilityLabel("Test All policies")
+        .accessibilityValue(feedback.isRunning ? "Testing" : (feedback.message ?? ""))
+        .help("Measure latency for every proxy (Test URL from profile)")
+        .onAppear { feedback.profileChanged(to: ProfileManager.shared.activeProfile.name) }
+        .onReceive(profileBridge.objectWillChange) { _ in
+            feedback.profileChanged(to: ProfileManager.shared.activeProfile.name)
+        }
+    }
+
+    private var displayTitle: String {
+        if feedback.isRunning { return "Testing…" }
+        return feedback.message ?? "Test All"
     }
 }
 

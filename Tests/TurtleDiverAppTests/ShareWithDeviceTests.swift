@@ -326,13 +326,23 @@ final class ShareWithDeviceTests: XCTestCase {
             snapshotURL: directory.appendingPathComponent("proxy-snapshot.json")
         )
         let tunnel = StubTunnelStatus()
+        // This suite is about the LAN share; Tailscale is "not installed" so
+        // neither Tailscale mode runs a command or reaches the machine's
+        // daemon.
+        struct NoTailscale: TailscaleCommandRunning {
+            func run(executable: URL, arguments: [String], timeout: TimeInterval) throws -> TailscaleCommandResult {
+                throw TailscaleCommandError.disabledUnderTesting
+            }
+        }
         let controller = EngineController(
             profileManager: manager,
             settings: settings,
             systemProxy: systemProxy,
             secrets: secrets,
             tunnel: tunnel,
-            lanAddress: lanAddress
+            lanAddress: lanAddress,
+            tailscaleCLIPath: { nil },
+            tailscaleRunner: NoTailscale()
         )
         return Harness(
             controller: controller,
@@ -610,6 +620,41 @@ final class ShareWithDeviceTests: XCTestCase {
         XCTAssertEqual(appDomain.string(forKey: sentinelKey), "keep-me",
                        "a reset built on a disposable suite must not touch the app's own domain")
         XCTAssertFalse(settings.isResetting)
+    }
+
+    /// Crash recovery: the two withdrawal markers are debts owed to the *next*
+    /// launch, not preferences. A reset turns the features off and wipes the
+    /// plist, but it must not forget that an exit-node or route withdrawal is
+    /// still owed — the machine would stay advertised with nothing left to
+    /// withdraw it. They must also survive the relaunch, which is the only place
+    /// that reads them back.
+    func testResetPreservesTheDurableWithdrawalMarkersAcrossARelaunch() async {
+        let suiteName = "turtlediver.reset.debt.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defaults.removePersistentDomain(forName: suiteName)
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let settings = SettingsManager(preferences: .suite(suiteName), secrets: FakeSecrets())
+        settings.exitNodeWithdrawalOwed = true
+        settings.remoteRouterWithdrawalOwed = true
+        settings.useProxyEngine = true
+
+        await settings.resetAllSettings()
+
+        XCTAssertTrue(settings.exitNodeWithdrawalOwed,
+                      "an exit-node withdrawal may still be owed after the reset")
+        XCTAssertTrue(settings.remoteRouterWithdrawalOwed,
+                      "a route withdrawal may still be owed after the reset")
+        XCTAssertNil(defaults.object(forKey: "useProxyEngine"),
+                     "an ordinary preference is wiped")
+        XCTAssertFalse(settings.isResetting)
+
+        // The relaunch the debt exists for: both markers were written back, and
+        // nothing else was.
+        let relaunched = SettingsManager(preferences: .suite(suiteName), secrets: FakeSecrets())
+        XCTAssertTrue(relaunched.exitNodeWithdrawalOwed)
+        XCTAssertTrue(relaunched.remoteRouterWithdrawalOwed)
+        XCTAssertFalse(relaunched.useProxyEngine)
     }
 
     // MARK: Reset — a live share

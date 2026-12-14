@@ -55,9 +55,11 @@ final class RequestLogCoalescingTests: XCTestCase {
         let suiteName = "turtlediver.log.coalescing.tests.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suiteName)!
         defaults.removePersistentDomain(forName: suiteName)
+        addTeardownBlock { defaults.removePersistentDomain(forName: suiteName) }
 
         let tempDir = URL(fileURLWithPath: NSTemporaryDirectory())
             .appendingPathComponent("engcoalesce-\(UUID().uuidString)", isDirectory: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: tempDir) }
         let snapshotURL = tempDir.appendingPathComponent("proxy-snapshot.json")
 
         let manager = ProfileManager(profilesDirectory: tempDir, defaults: defaults)
@@ -70,11 +72,18 @@ final class RequestLogCoalescingTests: XCTestCase {
         let systemProxy = SystemProxyManager(
             runner: InertNetworkSetupRunner(), defaults: defaults, snapshotURL: snapshotURL
         )
+        // The controller reads the engine on/off flag from its settings and its
+        // launch task purges legacy keys, so it gets the suite and the in-memory
+        // store rather than `SettingsManager.shared` and the login Keychain.
+        let secrets = InMemorySecrets()
+        let settings = SettingsManager(preferences: .suite(suiteName), secrets: secrets)
         let controller = EngineController(
             profileManager: manager,
-            settings: .shared,
+            settings: settings,
             systemProxy: systemProxy,
-            tunnel: StubTunnelStatus()
+            secrets: secrets,
+            tunnel: StubTunnelStatus(),
+            tailscaleCLIPath: { nil }
         )
         return (controller, manager)
     }

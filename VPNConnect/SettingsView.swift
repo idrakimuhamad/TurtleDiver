@@ -1,6 +1,63 @@
 import SwiftUI
 import AppKit
 
+@MainActor
+final class SettingsNavigationModel: ObservableObject {
+    @Published private(set) var history: SettingsNavigationHistory
+    @Published private(set) var selection: SettingsRoute
+    @Published private(set) var routeEditor: SettingsRoute
+
+    init(initialRoute: SettingsRoute? = nil) {
+        let stored = SettingsCatalog.route(forStoredValue: SettingsManager.shared.settingsPane)
+        let initial = initialRoute ?? stored
+        let savedEditor = SettingsRoute(rawValue: UserDefaults.standard.string(forKey: "settingsRoutesSubsection") ?? "routing")
+            ?? .routing
+        let history = SettingsNavigationHistory(initialRoute: initial, initialRouteEditor: savedEditor)
+        self.history = history
+        selection = history.current.section
+        routeEditor = history.current.routeEditor ?? savedEditor
+    }
+
+    func navigate(to route: SettingsRoute, routeEditor requestedEditor: SettingsRoute? = nil) {
+        let editor: SettingsRoute?
+        if let legacyEditor = SettingsCatalog.routeEditor(for: route) {
+            editor = legacyEditor
+        } else if SettingsCatalog.canonicalRoute(route) == .routes {
+            editor = requestedEditor ?? routeEditor
+        } else {
+            editor = nil
+        }
+        var next = history
+        next.navigate(to: route, routeEditor: editor)
+        guard next != history else { return }
+        history = next
+        apply(next.current)
+    }
+
+    func goBack() {
+        var next = history
+        guard let location = next.goBack() else { return }
+        history = next
+        apply(location)
+    }
+
+    func goForward() {
+        var next = history
+        guard let location = next.goForward() else { return }
+        history = next
+        apply(location)
+    }
+
+    private func apply(_ location: SettingsNavigationLocation) {
+        selection = location.section
+        if let editor = location.routeEditor {
+            routeEditor = editor
+            UserDefaults.standard.set(editor.rawValue, forKey: "settingsRoutesSubsection")
+        }
+        SettingsManager.shared.settingsPane = location.persistedRoute.rawValue
+    }
+}
+
 // MARK: - Root Settings View
 
 /// The Settings window: a sidebar in the order defined by `SettingsCatalog`,
@@ -11,19 +68,22 @@ import AppKit
 /// into, and the old stack forgot where you had been every time the window was
 /// reopened. The selected pane is persisted instead (`settingsPane`).
 struct SettingsView: View {
-    @ObservedObject private var settings = SettingsManager.shared
+    @ObservedObject private var navigation: SettingsNavigationModel
     @ObservedObject private var engine = EngineController.shared
-    @ObservedObject private var bridge = ProfileModelBridge.shared
 
     @State private var selection: SettingsRoute
     @State private var query = ""
     @State private var columnVisibility: NavigationSplitViewVisibility = .all
+    @State private var routeEditor: SettingsRoute
 
-    /// Deep links (the menu bar's Dashboard item) preselect a pane; otherwise
+    @AppStorage("settingsRoutesSubsection") private var storedRouteEditor = SettingsRoute.routing.rawValue
+
+    /// Deep links from the status menu preselect a pane; otherwise
     /// the pane the user had open last time wins.
-    init(initialRoute: SettingsRoute? = nil) {
-        _selection = State(initialValue: initialRoute
-            ?? SettingsCatalog.route(forStoredValue: SettingsManager.shared.settingsPane))
+    init(navigation: SettingsNavigationModel) {
+        _navigation = ObservedObject(wrappedValue: navigation)
+        _selection = State(initialValue: navigation.selection)
+        _routeEditor = State(initialValue: navigation.routeEditor)
     }
 
     var body: some View {
@@ -35,7 +95,16 @@ struct SettingsView: View {
         .navigationSplitViewStyle(.balanced)
         .frame(minWidth: 780, minHeight: 560)
         .onChange(of: selection) { _, newValue in
-            settings.settingsPane = newValue.rawValue
+            navigation.navigate(to: newValue, routeEditor: routeEditor)
+        }
+        .onChange(of: routeEditor) { _, newValue in
+            storedRouteEditor = newValue.rawValue
+            if selection == .routes { navigation.navigate(to: newValue, routeEditor: newValue) }
+        }
+        .onReceive(navigation.$history) { history in
+            let location = history.current
+            if selection != location.section { selection = location.section }
+            if let editor = location.routeEditor, routeEditor != editor { routeEditor = editor }
         }
         .onChange(of: columnVisibility) { _, newValue in
             // The sidebar *is* the navigation here, and dragging the divider
@@ -146,11 +215,35 @@ struct SettingsView: View {
         // capsule, hence the branch.
         if #available(macOS 26.0, *) {
             paneContent.toolbar {
+                ToolbarItem(placement: .navigation) {
+                    Button { navigation.goBack() } label: { Image(systemName: "chevron.left") }
+                        .disabled(!navigation.history.canGoBack)
+                        .accessibilityLabel("Back").help("Back")
+                        .keyboardShortcut("[", modifiers: .command)
+                }
+                ToolbarItem(placement: .navigation) {
+                    Button { navigation.goForward() } label: { Image(systemName: "chevron.right") }
+                        .disabled(!navigation.history.canGoForward)
+                        .accessibilityLabel("Forward").help("Forward")
+                        .keyboardShortcut("]", modifiers: .command)
+                }
                 ToolbarItem(placement: .navigation) { SettingsToolbarSpacer() }
                     .sharedBackgroundVisibility(.hidden)
             }
         } else {
             paneContent.toolbar {
+                ToolbarItem(placement: .navigation) {
+                    Button { navigation.goBack() } label: { Image(systemName: "chevron.left") }
+                        .disabled(!navigation.history.canGoBack)
+                        .accessibilityLabel("Back").help("Back")
+                        .keyboardShortcut("[", modifiers: .command)
+                }
+                ToolbarItem(placement: .navigation) {
+                    Button { navigation.goForward() } label: { Image(systemName: "chevron.right") }
+                        .disabled(!navigation.history.canGoForward)
+                        .accessibilityLabel("Forward").help("Forward")
+                        .keyboardShortcut("]", modifiers: .command)
+                }
                 ToolbarItem(placement: .navigation) { SettingsToolbarSpacer() }
             }
         }
@@ -158,31 +251,59 @@ struct SettingsView: View {
 
     @ViewBuilder
     private var paneContent: some View {
-        let item = SettingsCatalog.item(for: selection)
         switch selection {
+        case .overview:
+            OverviewView(setEngineEnabled: EngineController.shared.setEngineEnabled)
+        case .traffic, .dashboard:
+            TrafficView()
+        case .routes, .policies, .rules, .routing, .ruleSets:
+            RoutesWorkspaceView(routeEditor: $routeEditor)
+        case .profiles:
+            VStack(spacing: 0) {
+                MainSectionHeader(title: "Profiles", subtitle: "Named connection configurations")
+                    .padding(.horizontal, 24)
+                ProfilesView()
+            }
+        case .devices:
+            DevicesView()
+        case .history:
+            HistoryView()
+        case .logs:
+            MainLogView()
         case .vpn:
             VPNConfigurationView()
         case .appearance:
             AppearanceView()
-        case .history:
-            HistoryView()
         case .setup:
             SetupView()
         case .updates:
             UpdatesView()
         case .advanced:
             AdvancedView()
-        case .dashboard, .policies, .rules, .routing, .ruleSets, .profiles:
-            // These panes own their tables and toolbars; they only need the
-            // shared header above them.
-            SettingsListPane(title: item.title, subtitle: item.subtitle) {
-                switch selection {
-                case .dashboard: DashboardView()
-                case .policies: PoliciesView()
+        }
+    }
+}
+
+private struct RoutesWorkspaceView: View {
+    @Binding var routeEditor: SettingsRoute
+
+    var body: some View {
+        VStack(spacing: 0) {
+            MainSectionHeader(title: "Routes", subtitle: "Routing, rules, rule sets and policy groups")
+                .padding(.horizontal, 24)
+            Picker("Route tools", selection: $routeEditor) {
+                Text("Routing").tag(SettingsRoute.routing)
+                Text("Rules").tag(SettingsRoute.rules)
+                Text("Rule Sets").tag(SettingsRoute.ruleSets)
+                Text("Policies").tag(SettingsRoute.policies)
+            }
+            .pickerStyle(.segmented).padding(.horizontal, 24).padding(.bottom, 12)
+            Group {
+                switch routeEditor {
                 case .rules: RulesEditorView()
-                case .routing: RoutingView()
                 case .ruleSets: RuleSetsView()
-                default: ProfilesView()
+                case .policies: PoliciesView()
+                default: RoutingView()
                 }
             }
         }
@@ -207,6 +328,8 @@ struct VPNConfigurationView: View {
     /// Whether the Keychain holds an administrator password, read once per load
     /// so the row can say so without a Keychain read on every render.
     @State private var hasStoredAdminPassword = false
+    @State private var saveFeedbackTask: Task<Void, Never>?
+    @State private var saveFeedback = false
 
     var body: some View {
         SettingsPane(title: "VPN", subtitle: "Credentials, software token and split tunneling for the active profile") {
@@ -218,9 +341,22 @@ struct VPNConfigurationView: View {
         // thing here that does not save itself, so Save must never be a scroll
         // away from view.
         .safeAreaInset(edge: .bottom) {
-            SettingsSaveBar(isDirty: draft.differs(from: loaded), save: save, revert: revert)
+            SettingsSaveBar(isDirty: draft.differs(from: loaded), statusMessage: saveFeedback ? "Save action completed" : nil,
+                            save: save, revert: revert)
         }
         .onAppear(perform: load)
+        .onDisappear {
+            saveFeedbackTask?.cancel()
+            saveFeedbackTask = nil
+            saveFeedback = false
+        }
+        .onChange(of: draft.differs(from: loaded)) { _, isDirty in
+            if isDirty {
+                saveFeedbackTask?.cancel()
+                saveFeedbackTask = nil
+                saveFeedback = false
+            }
+        }
         .fileImporter(isPresented: $showFilePicker, allowedContentTypes: [.data]) { result in
             if case .success(let url) = result {
                 draft.tokenFilePath = url.path
@@ -377,6 +513,9 @@ struct VPNConfigurationView: View {
         loaded = current
         pickedTokenURL = nil
         hasStoredAdminPassword = !settings.adminPassword.isEmpty
+        saveFeedbackTask?.cancel()
+        saveFeedbackTask = nil
+        saveFeedback = false
     }
 
     private func revert() {
@@ -385,6 +524,7 @@ struct VPNConfigurationView: View {
     }
 
     private func save() {
+        saveFeedbackTask?.cancel()
         settings.vpnHost = draft.host
         settings.vpnID = draft.username
         settings.vpnPassword = draft.password
@@ -408,6 +548,13 @@ struct VPNConfigurationView: View {
         loaded = draft
         pickedTokenURL = nil
         hasStoredAdminPassword = !settings.adminPassword.isEmpty
+        saveFeedback = true
+        saveFeedbackTask = Task { @MainActor in
+            try? await Task.sleep(for: .seconds(2))
+            guard !Task.isCancelled else { return }
+            saveFeedback = false
+            saveFeedbackTask = nil
+        }
     }
 }
 
@@ -857,7 +1004,6 @@ struct ConnectionDetailView: View {
     let attempt: ConnectionAttempt
 
     @Environment(\.dismiss) private var dismiss
-    @State private var didCopyLog = false
 
     var body: some View {
         VStack(spacing: 0) {
@@ -915,11 +1061,7 @@ struct ConnectionDetailView: View {
                                     .font(.system(size: 10))
                                     .foregroundStyle(.tertiary)
                                 Spacer()
-                                Button(didCopyLog ? "Copied" : "Copy Log") {
-                                    NSPasteboard.general.clearContents()
-                                    NSPasteboard.general.setString(attempt.logOutput, forType: .string)
-                                    didCopyLog = true
-                                }
+                                CopyFeedbackButton(title: "Copy Log", value: attempt.logOutput)
                                 .controlSize(.small)
                                 .disabled(attempt.logOutput.isEmpty)
                             }

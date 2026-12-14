@@ -501,6 +501,7 @@ struct SettingsSecureField: View {
 /// the left, Revert / Save on the right.
 struct SettingsSaveBar: View {
     let isDirty: Bool
+    var statusMessage: String? = nil
     var saveTitle: String = "Save"
     let save: () -> Void
     let revert: () -> Void
@@ -510,7 +511,7 @@ struct SettingsSaveBar: View {
             Image(systemName: isDirty ? "pencil.circle.fill" : "checkmark.circle.fill")
                 .font(.system(size: 12))
                 .foregroundStyle(isDirty ? Color.orange : Color.green)
-            Text(isDirty ? "Unsaved changes" : "All changes saved")
+            Text(isDirty ? "Unsaved changes" : (statusMessage ?? "No pending changes"))
                 .font(.system(size: 11))
                 .foregroundStyle(.secondary)
             Spacer(minLength: 12)

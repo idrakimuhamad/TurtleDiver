@@ -42,16 +42,51 @@ final class ConnectRetryWiringTests: XCTestCase {
     /// quirk, and it is invisible until someone presses it.
     func testTheUIOffersARetryExactlyWhereTheModelAcceptsOne() throws {
         let view = try strippedCode(at: "VPNConnect/MainView.swift")
-        XCTAssertTrue(view.contains("case .error: return \"Reconnect\""),
-                      "the action button still promises a retry in the error state")
-        XCTAssertTrue(view.contains(".disabled(vpn.status == .disconnecting)"),
-                      "only the in-flight state may be disabled: a failed connect has to be clickable")
+        let titleStart = try XCTUnwrap(view.range(of: "static func title(for status: VPNStatus)"))
+        let titleRest = view[titleStart.upperBound...]
+        let titleEnd = try XCTUnwrap(titleRest.range(of: "\n    static func perform()"),
+                                     "the title slice must stop before the shared action")
+        let actionTitle = titleRest[..<titleEnd.lowerBound]
+        XCTAssertLessThan(actionTitle.count, 600, "the shared title slice must stop before the action")
+        XCTAssertTrue(actionTitle.contains("case .error: \"Reconnect\""),
+                      "the shared action title still offers a retry in the error state")
+        XCTAssertTrue(view.contains("action: VPNConnectionAction.perform"),
+                      "the popover invokes the shared connection action")
+        XCTAssertTrue(view.contains("Text(VPNConnectionAction.title(for: vpn.status))"),
+                      "the popover button uses the shared action title")
+        XCTAssertTrue(view.contains("VPNConnectionAction.title(for: vpn.status)"),
+                      "the popover gets its button title from the shared status mapping")
 
-        let tap = try XCTUnwrap(view.range(of: "private func actionButtonTapped()"))
-        let body = view[tap.lowerBound...].prefix(1400)
-        XCTAssertTrue(body.contains("case .disconnected, .error:"),
+        let overview = try strippedCode(at: "VPNConnect/Views/OverviewView.swift")
+        let actionStart = try XCTUnwrap(overview.range(of: "@ViewBuilder private var connectionAction"))
+        let actionRest = overview[actionStart.upperBound...]
+        let actionEnd = try XCTUnwrap(actionRest.range(of: "\n    private var connectionDetail"),
+                                      "connectionAction slice must end at its next declaration")
+        let connectionAction = String(actionRest[..<actionEnd.lowerBound])
+        XCTAssertTrue(connectionAction.contains("VPNConnectionAction.title(for: vpn.status)"))
+        XCTAssertTrue(connectionAction.contains("action: VPNConnectionAction.perform"))
+        // One button per macOS version branch, each with the same single rule.
+        let buttons = connectionAction.components(separatedBy: "Button(VPNConnectionAction.title(for: vpn.status)").count - 1
+        let disabledRules = connectionAction.components(separatedBy: ".disabled(").count - 1
+        let disconnectingRules = connectionAction
+            .components(separatedBy: ".disabled(vpn.status == .disconnecting)").count - 1
+        XCTAssertEqual(disconnectingRules, buttons, "every variant is disabled while disconnecting")
+        XCTAssertEqual(disabledRules, disconnectingRules,
+                       "disconnecting is the only state that disables the Overview action")
+
+        let settingsView = try strippedCode(at: "VPNConnect/SettingsView.swift")
+        XCTAssertTrue(settingsView.contains("OverviewView(setEngineEnabled: EngineController.shared.setEngineEnabled)"),
+                      "Overview computes the live title itself and uses the shared action")
+
+        let performStart = try XCTUnwrap(view.range(of: "static func perform()"))
+        let performRest = view[performStart.upperBound...]
+        let performEnd = try XCTUnwrap(performRest.range(of: "\n}\n\nstruct MainView: View"),
+                                      "perform slice must stop at the shared action enum end")
+        let performBody = performRest[..<performEnd.lowerBound]
+        XCTAssertLessThan(performBody.count, 2_600, "the shared action implementation slice must remain bounded")
+        XCTAssertTrue(performBody.contains("case .disconnected, .error:"),
                       "the tappable branch must include the status the label offers")
-        XCTAssertTrue(body.contains("vpn.connect()"), "…and must reach connect()")
+        XCTAssertTrue(performBody.contains("vpn.connect()"), "…and must reach connect()")
 
         let appDelegate = try strippedCode(at: "VPNConnect/AppDelegate.swift")
         let toggle = try XCTUnwrap(appDelegate.range(of: "@objc private func toggleVPN()"))

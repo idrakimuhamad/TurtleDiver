@@ -1,4 +1,5 @@
 import XCTest
+import Foundation
 @testable import TurtleDiverAppGlue
 
 /// The main window is one window in two states: compact controls by default and
@@ -20,6 +21,13 @@ final class MainWindowLayoutTests: XCTestCase {
         XCTAssertGreaterThan(expanded.height, compact.height)
         XCTAssertEqual(expanded.width, MainWindowLayout.expandedWidth)
         XCTAssertEqual(expanded.height, MainWindowLayout.expandedHeight)
+    }
+
+    func testFullWindowMinimumFitsSidebarAndDetail() {
+        XCTAssertGreaterThan(MainWindowLayout.expandedMinimumWidth, MainWindowLayout.compactWidth)
+        XCTAssertLessThanOrEqual(MainWindowLayout.expandedMinimumWidth, MainWindowLayout.expandedWidth)
+        XCTAssertGreaterThan(MainWindowLayout.expandedMinimumHeight, MainWindowLayout.compactHeight)
+        XCTAssertLessThanOrEqual(MainWindowLayout.expandedMinimumHeight, MainWindowLayout.expandedHeight)
     }
 
     func testLargeScreenLeavesTheTargetSizeAlone() {
@@ -51,15 +59,27 @@ final class MainWindowLayoutTests: XCTestCase {
         }
     }
 
+    /// The expansion state is a real preference: `AppDelegate` sizes the next
+    /// window from it. A disposable suite stands in for the user's plist, so
+    /// running the tests never reads or writes `UserDefaults.standard`.
     func testExpansionStateIsPersistedForTheNextLaunch() {
-        let settings = SettingsManager.shared
-        let original = settings.dashboardExpanded
-        defer { settings.dashboardExpanded = original }
+        let suiteName = "turtlediver.window.layout.tests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defaults.removePersistentDomain(forName: suiteName)
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let settings = SettingsManager(preferences: .suite(suiteName), secrets: InMemorySecrets())
+        XCTAssertFalse(settings.dashboardExpanded, "a fresh suite starts compact")
 
         settings.dashboardExpanded = true
-        XCTAssertTrue(UserDefaults.standard.bool(forKey: "mainWindowDashboardExpanded"))
+        XCTAssertTrue(defaults.bool(forKey: "mainWindowDashboardExpanded"))
+
+        // The next launch reads the same suite back.
+        let relaunched = SettingsManager(preferences: .suite(suiteName), secrets: InMemorySecrets())
+        XCTAssertTrue(relaunched.dashboardExpanded,
+                      "the expanded window must reopen expanded")
 
         settings.dashboardExpanded = false
-        XCTAssertFalse(UserDefaults.standard.bool(forKey: "mainWindowDashboardExpanded"))
+        XCTAssertFalse(defaults.bool(forKey: "mainWindowDashboardExpanded"))
     }
 }

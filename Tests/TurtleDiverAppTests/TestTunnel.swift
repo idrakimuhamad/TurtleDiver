@@ -33,3 +33,28 @@ final class StubTunnelStatus: TunnelStatusSource {
         changes.send(status)
     }
 }
+
+/// An in-memory `SecretStore` shared by the tests that build a `SettingsManager`
+/// or an `EngineController`.
+///
+/// The production default is the login Keychain, and both "Reset all settings"
+/// and the launch-time legacy purge delete from it. Injecting this keeps a test
+/// process out of the user's Keychain entirely — and out of any system dialog a
+/// locked or unrelated item can raise.
+final class InMemorySecrets: SecretStore, @unchecked Sendable {
+    private let lock = NSLock()
+    private var items: [String: String] = [:]
+
+    func retrieve(account: String) -> String? {
+        lock.lock(); defer { lock.unlock() }
+        return items[account]
+    }
+
+    func store(password: String, account: String) {
+        lock.lock(); items[account] = password; lock.unlock()
+    }
+
+    func delete(account: String) {
+        lock.lock(); items.removeValue(forKey: account); lock.unlock()
+    }
+}

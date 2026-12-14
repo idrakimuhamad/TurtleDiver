@@ -1,20 +1,11 @@
 import SwiftUI
 
-/// The live request table, shared by the main window's expanded dashboard
-/// (wide columns) and Settings → Dashboard (stacked rows, inside a `Form`).
+/// The live, wide request table hosted in Traffic. The host provides the scroll view.
 ///
-/// Owns its own pause/filter/search state so both call sites behave the same:
-/// pausing freezes a snapshot instead of dropping entries — the engine keeps
-/// logging, the UI just stops moving.
+/// Owns pause/filter/search state: pausing freezes a snapshot instead of
+/// dropping entries — the engine keeps logging, the UI just stops moving.
 struct RequestsCard: View {
     @ObservedObject private var controller = EngineController.shared
-
-    /// Stacked row layout for narrow hosts (the Settings pane); the default
-    /// renders the wide Time · Host · Rule · Policy · Duration · Size table.
-    var compactRows: Bool = false
-    /// Card background + padding. Off when embedded in a `Form` section that
-    /// already provides the chrome.
-    var chrome: Bool = true
 
     @State private var paused = false
     @State private var frozen: [RequestEntry] = []
@@ -43,20 +34,6 @@ struct RequestsCard: View {
             Divider()
             if visible.isEmpty {
                 emptyState
-            } else if compactRows {
-                // Lazy: the log keeps up to 1000 rows in memory, and the main
-                // window's ScrollView is the only viewport — offscreen rows
-                // must not be built. An eager stack instantiates every row
-                // (~10 Text views each) and re-lays them out on every request
-                // event, which is what made scrolling the table crawl while
-                // traffic flowed. (Inside a Form section the lazy stack is
-                // eager in practice — the Form row has no viewport — which is
-                // the Settings pane's pre-existing behaviour.)
-                LazyVStack(alignment: .leading, spacing: 0) {
-                    ForEach(visible.reversed()) { entry in
-                        StackedRequestRow(entry: entry) { selected = entry }
-                    }
-                }
             } else {
                 columnHeader
                 Divider().opacity(0.5)
@@ -67,14 +44,10 @@ struct RequestsCard: View {
                 }
             }
         }
-        .padding(chrome ? 12 : 0)
-        .background {
-            if chrome {
-                RoundedRectangle(cornerRadius: 10)
-                    .fill(Color.secondary.opacity(0.07))
-                    .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Color.secondary.opacity(0.12)))
-            }
-        }
+        .padding(12)
+        .background(RoundedRectangle(cornerRadius: 10)
+            .fill(Color.secondary.opacity(0.07))
+            .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Color.secondary.opacity(0.12))))
         .sheet(item: $selected) { entry in
             if let live = RequestFormat.selectedEntry(in: visible, id: entry.id, fallback: entry) {
                 RequestDetailSheet(entry: live)
@@ -121,7 +94,7 @@ struct RequestsCard: View {
                 TextField("Search hosts, rules or policies", text: $query)
                     .textFieldStyle(.plain)
                     .font(.system(size: 11))
-                    .frame(width: compactRows ? 120 : 190)
+                    .frame(width: 190)
             }
             .padding(.horizontal, 7)
             .frame(height: 22)
@@ -183,7 +156,7 @@ struct RequestsCard: View {
                 .foregroundStyle(.secondary)
         }
         .frame(maxWidth: .infinity)
-        .padding(.vertical, compactRows ? 18 : 26)
+        .padding(.vertical, 26)
     }
 
     private var emptyMessage: String {
@@ -333,67 +306,6 @@ private struct WideRequestRow: View {
     }
 }
 
-// MARK: - Stacked row (Settings)
-
-private struct StackedRequestRow: View {
-    let entry: RequestEntry
-    var onOpen: () -> Void = {}
-
-    @State private var hovering = false
-
-    var body: some View {
-        HStack {
-            VStack(alignment: .leading, spacing: 1) {
-                Text(verbatim: "\(entry.host):\(entry.port)")
-                    .font(.system(size: 11, design: .monospaced))
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                HStack(spacing: 5) {
-                    Text(RequestFormat.subtitle(entry))
-                        .font(.system(size: 9, weight: .semibold))
-                        .foregroundStyle(entry.error == nil ? Color.secondary : Color.red)
-                        .lineLimit(1)
-                    if let client = entry.client {
-                        Label(client, systemImage: "iphone")
-                            .font(.system(size: 8, design: .monospaced))
-                            .foregroundStyle(.teal)
-                            .lineLimit(1)
-                            .help("Request from shared device \(client)")
-                    }
-                }
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-
-            Text(RequestFormat.ruleText(entry.rule))
-                .font(.system(size: 10, design: .monospaced))
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
-                .truncationMode(.middle)
-                .frame(width: 120, alignment: .leading)
-
-            Text(entry.policy)
-                .font(.system(size: 11, weight: entry.policy == BuiltinPolicy.reject.rawValue ? .semibold : .regular, design: .monospaced))
-                .foregroundStyle(RequestFormat.policyColor(entry.policy))
-                .frame(width: 90, alignment: .leading)
-
-            Text(RequestFormat.size(entry.bytesToDestination + entry.bytesToClient))
-                .font(.system(size: 10, design: .monospaced))
-                .foregroundStyle(.secondary)
-                .frame(width: 70, alignment: .trailing)
-
-            Text(RequestFormat.durationText(entry))
-                .font(.system(size: 10, design: .monospaced))
-                .foregroundStyle(RequestFormat.isLive(entry) ? Color.secondary.opacity(0.55) : Color.secondary)
-                .frame(width: 56, alignment: .trailing)
-        }
-        .padding(.vertical, 2)
-        .contentShape(Rectangle())
-        .onHover { hovering = $0 }
-        .onTapGesture(perform: onOpen)
-        .background(hovering ? Color.accentColor.opacity(0.14) : Color.clear)
-    }
-}
-
 // MARK: - Detail sheet
 
 /// Everything the engine could read from one request, with no claim of more.
@@ -405,7 +317,6 @@ private struct RequestDetailSheet: View {
     let entry: RequestEntry
 
     @Environment(\.dismiss) private var dismiss
-    @State private var copied = false
 
     private var sections: [RequestFormat.DetailSection] {
         RequestFormat.detailSections(entry)
@@ -459,12 +370,7 @@ private struct RequestDetailSheet: View {
 
     private var footer: some View {
         HStack(spacing: 8) {
-            Button(copied ? "Copied" : "Copy All") {
-                let text = RequestFormat.detailText(entry)
-                NSPasteboard.general.clearContents()
-                NSPasteboard.general.setString(text, forType: .string)
-                copied = true
-            }
+            CopyFeedbackButton(title: "Copy All", value: RequestFormat.detailText(entry))
             .help("Copy every section as plain text")
             Text("Select any value to copy just that part.")
                 .font(.system(size: 10))

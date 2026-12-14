@@ -52,12 +52,12 @@ enum StartupLog {
 
 class AppDelegate: NSObject, NSApplicationDelegate {
     
-    var window: NSWindow!
     var settingsWindowController: SettingsWindowController?
     var menuBarManager: MenuBarManager!
     private var cancellables = Set<AnyCancellable>()
     
     func applicationDidFinishLaunching(_ aNotification: Notification) {
+        _ = NSApp.setActivationPolicy(.accessory)
         // Recorded first, before anything that can block or fail, so that a run
         // which never reaches its quit is still on the record. `lifecycle.log`
         // pairs this with the quit trace in `applicationWillTerminate`.
@@ -122,10 +122,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         menuBarManager = MenuBarManager()
         StartupLog.write("Step 2 done.")
         
-        // 3. Create and show the main window
-        StartupLog.write("Step 3: Setting up main window...")
-        setupMainWindow()
-        StartupLog.write("Step 3 done. window: \(window != nil), visible: \(window?.isVisible ?? false)")
+        // 3. The app is menu-bar first: no window is created or activated here.
         
         // 4. Observe theme changes
         StartupLog.write("Step 4: Setting up theme observation...")
@@ -136,36 +133,15 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             }
             .store(in: &cancellables)
         
-        // 5. Observe debug mode for window resize
+        // 5. Initialize the proxy engine controller.
         StartupLog.write("Step 5: Initializing proxy engine controller...")
         _ = EngineController.shared // auto-starts the engine when enabled
+        _ = RemoteAccessController.shared
         StartupLog.write("Step 5 done.")
-        
-        // 5b. Keep the main window sized to its presentation state: compact
-        // controls by default, the full dashboard when expanded. The view
-        // switches instantly, the frame animates here.
-        SettingsManager.shared.$dashboardExpanded
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in
-                self?.resizeWindowForContent()
-            }
-            .store(in: &cancellables)
         
         // 7. Apply initial theme
         applyTheme(SettingsManager.shared.theme)
         StartupLog.write("Step 7: Theme applied")
-        
-        // 6. Activate last, after everything is set up
-        StartupLog.write("Step 6: Activating...")
-        NSApp.activate(ignoringOtherApps: true)
-        window.makeKeyAndOrderFront(nil)
-        window.orderFrontRegardless()
-        StartupLog.write("Step 6 done. isVisible: \(window.isVisible), isKeyWindow: \(window.isKeyWindow)")
-        
-        // 8. Immediately set the correct window height (before the debounced observation fires)
-        resizeWindowForContent()
-        StartupLog.write("Step 8: Initial window height set")
-        
         // 9. Ask whether there is a newer release — last, and off the main
         // thread. Last because a launch must never wait on the network, and
         // off the main thread because the request waits on a socket. The
@@ -178,75 +154,6 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         StartupLog.write("Step 9 done. enabled: \(checkForUpdates)")
 
         StartupLog.write("applicationDidFinishLaunching complete")
-    }
-    
-    private func setupMainWindow() {
-        StartupLog.write("  setupMainWindow: creating MainView...")
-        let mainView = MainView()
-        let hostingView = NSHostingView(rootView: mainView)
-        hostingView.translatesAutoresizingMaskIntoConstraints = false
-        StartupLog.write("  setupMainWindow: hostingView created")
-
-        let initialSize = MainWindowLayout.targetSize(
-            expanded: SettingsManager.shared.dashboardExpanded,
-            screen: NSScreen.main?.frame.size
-        )
-
-        window = NSWindow(
-            contentRect: NSRect(origin: .zero, size: initialSize),
-            styleMask: [.titled, .closable, .miniaturizable, .resizable],
-            backing: .buffered,
-            defer: false
-        )
-        window.contentView = hostingView
-        window.title = "TurtleDiver"
-        // The window's own header carries the app name, exactly like the
-        // compact/expanded designs; the title stays for the Window menu.
-        window.titleVisibility = .hidden
-        window.minSize = NSSize(width: MainWindowLayout.compactWidth, height: 480)
-        window.maxSize = NSSize(width: 1400, height: 1100)
-        window.isReleasedWhenClosed = false
-        window.center()
-        StartupLog.write("  setupMainWindow: window created, frame: \(NSStringFromRect(window.frame))")
-        
-        // Pin the hosting view to all edges — same approach as old AppKit code
-        NSLayoutConstraint.activate([
-            hostingView.topAnchor.constraint(equalTo: hostingView.superview!.topAnchor),
-            hostingView.leadingAnchor.constraint(equalTo: hostingView.superview!.leadingAnchor),
-            hostingView.trailingAnchor.constraint(equalTo: hostingView.superview!.trailingAnchor),
-            hostingView.bottomAnchor.constraint(equalTo: hostingView.superview!.bottomAnchor)
-        ])
-        
-        addSettingsTitlebarAccessory(to: window)
-        StartupLog.write("  setupMainWindow: accessory added")
-    }
-    
-    private func addSettingsTitlebarAccessory(to window: NSWindow) {
-        let accessory = NSTitlebarAccessoryViewController()
-        let view = NSView(frame: NSRect(x: 0, y: 0, width: 34, height: 22))
-        
-        let button = NSButton()
-        button.translatesAutoresizingMaskIntoConstraints = false
-        let config = NSImage.SymbolConfiguration(scale: .medium)
-        button.image = NSImage(systemSymbolName: "gearshape", accessibilityDescription: "Settings")?.withSymbolConfiguration(config)
-        button.bezelStyle = .inline
-        button.isBordered = false
-        button.contentTintColor = .labelColor
-        button.target = self
-        button.action = #selector(showSettings)
-        
-        view.addSubview(button)
-        accessory.view = view
-        accessory.layoutAttribute = .right
-        
-        NSLayoutConstraint.activate([
-            button.centerXAnchor.constraint(equalTo: view.centerXAnchor),
-            button.centerYAnchor.constraint(equalTo: view.centerYAnchor),
-            button.widthAnchor.constraint(equalToConstant: 24),
-            button.heightAnchor.constraint(equalToConstant: 22)
-        ])
-        
-        window.addTitlebarAccessoryViewController(accessory)
     }
     
     private func applyTheme(_ theme: AppTheme) {
@@ -265,24 +172,18 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     }
     
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        if !flag {
-            showMainWindow()
-        }
+        if !flag { menuBarManager.showPopover() }
         return true
     }
-    
-    @objc func showMainWindow() {
-        NSApp.activate(ignoringOtherApps: true)
-        window.makeKeyAndOrderFront(nil)
-        window.orderFrontRegardless()
-    }
-    
+
+    @MainActor
     @objc func showSettings() {
         openSettingsRoute(nil)
     }
 
     /// Menu bar: jump straight to the tools pane — the one place that answers
     /// "why won't it connect" when a command-line tool is missing.
+    @MainActor
     @objc func showToolSetup() {
         openSettingsRoute(.setup)
     }
@@ -291,6 +192,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     /// the status item's row, which only appears when there is one — an update
     /// notification that lingers after the update is a notification nobody
     /// reads.
+    @MainActor
     @objc func showUpdates() {
         openSettingsRoute(.updates)
     }
@@ -316,9 +218,12 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         return true
     }
 
-    /// Opens Settings, optionally deep-linking to a route (menu bar actions;
-    /// nil = root menu).
+    /// Opens the single Settings window, optionally deep-linking to a route;
+    /// nil opens the last selected pane.
+    @MainActor
     func openSettingsRoute(_ route: SettingsRoute?) {
+        menuBarManager.closePopover()
+        if let route { SettingsManager.shared.settingsPane = route.rawValue }
         if settingsWindowController == nil {
             settingsWindowController = SettingsWindowController()
         }
@@ -337,53 +242,13 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         LifecycleLog.append(.willTerminateBegan)
 
         EngineController.shared.shutdown()
+        RemoteAccessController.shared.shutdown()
         VPNManager.shared.cleanupOnTermination()
 
         LifecycleLog.append(.willTerminateEnded)
     }
     
-    /// Sizes the window to the current presentation state (compact controls or
-    /// expanded dashboard), keeping the top edge and the horizontal centre
-    /// anchored and animating the change.
-    ///
-    /// Deliberately *not* driven by VPN status or by other content changes: the
-    /// window is resizable, and snapping it back on every state change would
-    /// fight a user who just dragged its corner. Only the compact ↔ expanded
-    /// decision (and launch) resizes.
-    func resizeWindowForContent() {
-        guard let window = window else { return }
-
-        let screen = window.screen ?? NSScreen.main
-        let target = MainWindowLayout.targetSize(
-            expanded: SettingsManager.shared.dashboardExpanded,
-            screen: screen?.frame.size
-        )
-        let currentFrame = window.frame
-        let currentContent = window.contentRect(forFrameRect: currentFrame).size
-        guard abs(currentContent.width - target.width) > 8 || abs(currentContent.height - target.height) > 8 else {
-            return // already the right size (or close enough)
-        }
-
-        let newFrameRect = window.frameRect(forContentRect: NSRect(origin: .zero, size: target))
-        var newFrame = currentFrame
-        newFrame.size = newFrameRect.size
-        // Keep the top edge and the horizontal centre where they were.
-        newFrame.origin.y = currentFrame.origin.y + (currentFrame.size.height - newFrame.size.height)
-        newFrame.origin.x = currentFrame.origin.x - (newFrame.size.width - currentFrame.size.width) / 2
-
-        // Never park the window off-screen when growing near a display edge.
-        if let visible = screen?.visibleFrame {
-            newFrame.origin.x = min(max(newFrame.origin.x, visible.minX), max(visible.maxX - newFrame.width, visible.minX))
-            newFrame.origin.y = min(max(newFrame.origin.y, visible.minY), max(visible.maxY - newFrame.height, visible.minY))
-        }
-
-        NSAnimationContext.runAnimationGroup { context in
-            context.duration = 0.38
-            context.timingFunction = CAMediaTimingFunction(controlPoints: 0.34, 1.2, 0.64, 1.0)
-            window.animator().setFrame(newFrame, display: true)
-        }
-    }
-    
+    @MainActor
     private func setupMenuBar() {
         StartupLog.write("  setupMenuBar: creating main menu...")
         let mainMenu = NSMenu()
@@ -435,6 +300,19 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         editMenu.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
         editMenu.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
         editMenu.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+
+        let viewMenuItem = NSMenuItem(title: "View", action: nil, keyEquivalent: "")
+        mainMenu.addItem(viewMenuItem)
+        let viewMenu = NSMenu(title: "View")
+        viewMenu.autoenablesItems = false
+        viewMenuItem.submenu = viewMenu
+        for section in MainSection.allCases {
+            let item = NSMenuItem(title: section.title, action: #selector(openMainSection(_:)), keyEquivalent: section.shortcut)
+            item.keyEquivalentModifierMask = .command
+            item.target = self
+            item.representedObject = section.rawValue
+            viewMenu.addItem(item)
+        }
         
         StartupLog.write("  setupMenuBar: assigning mainMenu...")
         NSApp.mainMenu = mainMenu
@@ -444,11 +322,20 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         }.joined(separator: "; ")
         StartupLog.write("  setupMenuBar: done. menu=\(menuDump)")
     }
+
+    @MainActor
+    @objc private func openMainSection(_ sender: NSMenuItem) {
+        guard let value = sender.representedObject as? String else { return }
+        let section = MainSection.route(forStoredValue: value)
+        openSettingsRoute(SettingsCatalog.route(for: section))
+    }
 }
 
 @MainActor
 final class MenuBarManager: NSObject {
     private var statusItem: NSStatusItem!
+    private let popover = NSPopover()
+    private var contextMenu = NSMenu()
     private var cancellables = Set<AnyCancellable>()
     private var lastKnownStatus: VPNStatus = .disconnected
     
@@ -457,10 +344,24 @@ final class MenuBarManager: NSObject {
         super.init()
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         StartupLog.write("MenuBarManager.init: statusItem created: \(statusItem != nil)")
+
+        popover.behavior = .transient
+        popover.animates = true
+        popover.contentSize = NSSize(width: 380, height: 480)
+        popover.contentViewController = NSHostingController(rootView: MainView(
+            openSettings: { [weak self] route in
+                (NSApp.delegate as? AppDelegate)?.openSettingsRoute(route)
+                self?.closePopover()
+            },
+            quit: { NSApp.terminate(nil) }
+        ))
         
         if let button = statusItem.button {
             button.image = NSImage(named: "MenuBarIcon")
-            button.imagePosition = .imageLeft
+            button.imagePosition = .imageOnly
+            button.target = self
+            button.action = #selector(statusItemClicked(_:))
+            button.sendAction(on: [.leftMouseUp, .rightMouseUp])
             StartupLog.write("MenuBarManager.init: button image set: \(button.image != nil)")
         } else {
             StartupLog.write("MenuBarManager.init: WARNING - no statusItem.button!")
@@ -518,6 +419,17 @@ final class MenuBarManager: NSObject {
                 }
             }
             .store(in: &cancellables)
+
+        RemoteAccessController.shared.$phase
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    self.updateStatusItem(for: self.lastKnownStatus)
+                    self.updateMenu(status: self.lastKnownStatus)
+                }
+            }
+            .store(in: &cancellables)
     }
     
     private func updateStatusItem(for status: VPNStatus) {
@@ -537,16 +449,11 @@ final class MenuBarManager: NSObject {
             // Let's stick to the icon, but maybe we can change opacity or add an overlay if needed.
             // For now, the user requested "use icon-menu-bar.png for the menubar".
             // We'll keep the icon consistent.
-            button.contentTintColor = nil // Default system behavior
+            button.contentTintColor = NSColor.systemGreen
             
         case .disconnected:
             // Ensure it looks "inactive" or just normal?
             // Usually inactive icons are just the icon.
-            button.contentTintColor = NSColor.tertiaryLabelColor // Make it dimmer? Or just default.
-            // Actually, for menu bar, default is best. 
-            // Let's try to distinguish connected state by using default (high contrast)
-            // and disconnected by using secondary label color?
-            // Or maybe just keep it simple as requested.
             button.contentTintColor = EngineController.shared.engineRunning ? nil : NSColor.secondaryLabelColor
             
         case .connecting, .disconnecting:
@@ -556,11 +463,47 @@ final class MenuBarManager: NSObject {
         case .error:
             button.contentTintColor = NSColor.systemRed
         }
-        
-        // If the user wants the icon to be exactly the image provided without tinting:
-        // Then we should not set template mode in Assets.xcassets.
-        // But standard macOS menu bar icons should be templates.
-        // I will assume standard behavior (template) + status indication via tint.
+
+        let remote = RemoteAccessController.shared
+        let engine = EngineController.shared
+        let spokenStatus = "VPN \(Self.statusWord(status)); proxy engine \(engine.engineRunning ? "on" : "off"); Remote Access \(RemoteAccessPresentation.title(remote.phase))"
+        button.setAccessibilityLabel("TurtleDiver")
+        button.setAccessibilityValue(spokenStatus)
+        button.toolTip = spokenStatus
+    }
+
+    @objc private func statusItemClicked(_ sender: NSStatusBarButton) {
+        guard let event = NSApp.currentEvent else { togglePopover(); return }
+        if event.type == .rightMouseUp {
+            closePopover()
+            contextMenu.popUp(positioning: nil, at: NSPoint(x: 0, y: sender.bounds.height), in: sender)
+        } else {
+            togglePopover()
+        }
+    }
+
+    func togglePopover() {
+        if popover.isShown { popover.performClose(nil) }
+        else { showPopover() }
+    }
+
+    func showPopover() {
+        guard !popover.isShown, let button = statusItem.button else { return }
+        popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+    }
+
+    func closePopover() {
+        if popover.isShown { popover.performClose(nil) }
+    }
+
+    private static func statusWord(_ status: VPNStatus) -> String {
+        switch status {
+        case .connected: "connected"
+        case .disconnected: "disconnected"
+        case .connecting: "connecting"
+        case .disconnecting: "disconnecting"
+        case .error: "error"
+        }
     }
     
     private func updateMenu(status: VPNStatus) {
@@ -579,6 +522,13 @@ final class MenuBarManager: NSObject {
         let statusMenuItem = NSMenuItem(title: statusTitle, action: #selector(openMainWindow), keyEquivalent: "")
         statusMenuItem.target = self
         menu.addItem(statusMenuItem)
+
+        let remote = RemoteAccessController.shared
+        let remoteTitle = "Remote Access: \(RemoteAccessPresentation.title(remote.phase))"
+        let remoteItem = NSMenuItem(title: remoteTitle, action: #selector(openRemoteAccess), keyEquivalent: "")
+        remoteItem.image = NSImage(systemSymbolName: RemoteAccessPresentation.symbol(remote.phase), accessibilityDescription: remoteTitle)
+        remoteItem.target = self
+        menu.addItem(remoteItem)
 
         menu.addItem(NSMenuItem.separator())
 
@@ -640,7 +590,7 @@ final class MenuBarManager: NSObject {
         menu.addItem(NSMenuItem.separator())
 
         // 4. Dashboard + Settings
-        let dashboardItem = NSMenuItem(title: "Open Dashboard…", action: #selector(openDashboard), keyEquivalent: "")
+        let dashboardItem = NSMenuItem(title: "Open TurtleDiver", action: #selector(openDashboard), keyEquivalent: "")
         dashboardItem.target = self
         menu.addItem(dashboardItem)
 
@@ -672,7 +622,7 @@ final class MenuBarManager: NSObject {
         quitItem.target = self
         menu.addItem(quitItem)
 
-        statusItem.menu = menu
+        contextMenu = menu
     }
 
     /// Status-bar icon: base asset with a distinct look while the engine is
@@ -729,16 +679,11 @@ final class MenuBarManager: NSObject {
     }
     
     @objc private func openMainWindow() {
-        if let appDelegate = NSApp.delegate as? AppDelegate {
-            appDelegate.showMainWindow()
-        }
+        showPopover()
     }
     
     @objc private func openSettings() {
         if let appDelegate = NSApp.delegate as? AppDelegate {
-            // First ensure app is active and main window is available if needed, 
-            // but requirements say "open the main app, and open settings focused"
-            appDelegate.showMainWindow()
             appDelegate.showSettings()
         }
     }
@@ -788,9 +733,11 @@ final class MenuBarManager: NSObject {
     }
 
     @objc private func openDashboard() {
-        if let appDelegate = NSApp.delegate as? AppDelegate {
-            appDelegate.openSettingsRoute(.dashboard)
-        }
+        showPopover()
+    }
+
+    @objc private func openRemoteAccess() {
+        (NSApp.delegate as? AppDelegate)?.openSettingsRoute(.devices)
     }
 
     @objc private func openUpdates() {

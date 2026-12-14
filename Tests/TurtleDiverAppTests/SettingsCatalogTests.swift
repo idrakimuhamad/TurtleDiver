@@ -10,15 +10,19 @@ final class SettingsCatalogTests: XCTestCase {
     // MARK: Completeness
 
     func testEveryRouteHasExactlyOneItem() {
-        for route in SettingsRoute.allCases {
+        for route in SettingsCatalog.sidebarRoutes {
             let matching = SettingsCatalog.items.filter { $0.route == route }
             XCTAssertEqual(matching.count, 1, "\(route.rawValue) has \(matching.count) sidebar items")
         }
     }
 
     func testItemLookupIsTotalAndPrefersTheMatchingRoute() {
-        for route in SettingsRoute.allCases {
+        for route in SettingsCatalog.sidebarRoutes {
             XCTAssertEqual(SettingsCatalog.item(for: route).route, route)
+        }
+        XCTAssertEqual(SettingsCatalog.item(for: .dashboard).route, .traffic)
+        for legacy in [SettingsRoute.policies, .rules, .routing, .ruleSets] {
+            XCTAssertEqual(SettingsCatalog.item(for: legacy).route, .routes)
         }
     }
 
@@ -28,14 +32,15 @@ final class SettingsCatalogTests: XCTestCase {
     }
 
     func testEveryGroupInUseIsListedAndOrderIsStable() {
-        XCTAssertEqual(SettingsCatalog.groups, [.connection, .engine, .monitoring, .application])
+        XCTAssertEqual(SettingsCatalog.groups, [.workspace, .connection, .application])
         // Concatenating the groups must reproduce the flat list in order.
         let flattened = SettingsCatalog.groups.flatMap { SettingsCatalog.items(in: $0) }
-        XCTAssertEqual(flattened.map(\.route), SettingsCatalog.items.map(\.route))
+        XCTAssertEqual(flattened.map(\.route), SettingsCatalog.sidebarItems.map(\.route))
     }
 
-    func testConnectionPanesComeFirst() {
-        XCTAssertEqual(SettingsCatalog.items.first?.route, .vpn)
+    func testWorkspaceToolsComeBeforePreferences() {
+        XCTAssertEqual(Array(SettingsCatalog.sidebarItems.prefix(7)).map(\.route),
+                       [.overview, .traffic, .routes, .profiles, .devices, .history, .logs])
     }
 
     /// Setup is the pane a stuck user is sent to, so it sits in Application
@@ -49,7 +54,7 @@ final class SettingsCatalogTests: XCTestCase {
     // MARK: Copy
 
     func testTitlesAndSubtitlesArePresentAndTerse() {
-        for item in SettingsCatalog.items {
+        for item in SettingsCatalog.sidebarItems {
             XCTAssertFalse(item.title.isEmpty)
             XCTAssertFalse(item.subtitle.isEmpty, "\(item.route.rawValue) has no subtitle")
             XCTAssertLessThanOrEqual(item.subtitle.count, 80, "\(item.title) subtitle is too long to read")
@@ -59,7 +64,7 @@ final class SettingsCatalogTests: XCTestCase {
     }
 
     func testKeywordsAreLowercaseAndUnique() {
-        for item in SettingsCatalog.items {
+        for item in SettingsCatalog.sidebarItems {
             XCTAssertFalse(item.keywords.isEmpty, "\(item.title) has no search keywords")
             for keyword in item.keywords {
                 XCTAssertEqual(keyword, keyword.lowercased(), "keyword \(keyword) should be lowercase")
@@ -71,7 +76,7 @@ final class SettingsCatalogTests: XCTestCase {
 
     /// A typo'd symbol renders as a blank chip with no warning at runtime.
     func testEverySymbolResolves() {
-        for item in SettingsCatalog.items {
+        for item in SettingsCatalog.sidebarItems {
             XCTAssertNotNil(NSImage(systemSymbolName: item.symbol, accessibilityDescription: nil),
                             "\(item.title) uses an unknown SF Symbol: \(item.symbol)")
         }
@@ -80,12 +85,12 @@ final class SettingsCatalogTests: XCTestCase {
     // MARK: Search
 
     func testEmptyQueryShowsEverything() {
-        XCTAssertEqual(SettingsCatalog.filter("").map(\.route), SettingsCatalog.items.map(\.route))
-        XCTAssertEqual(SettingsCatalog.filter("   \n ").map(\.route), SettingsCatalog.items.map(\.route))
+        XCTAssertEqual(SettingsCatalog.filter("").map(\.route), SettingsCatalog.sidebarItems.map(\.route))
+        XCTAssertEqual(SettingsCatalog.filter("   \n ").map(\.route), SettingsCatalog.sidebarItems.map(\.route))
     }
 
     func testSearchMatchesTitlesInsensitively() {
-        XCTAssertEqual(SettingsCatalog.filter("ROUTING").map(\.route), [.routing])
+        XCTAssertEqual(SettingsCatalog.filter("ROUTING").map(\.route), [.routes])
         XCTAssertEqual(SettingsCatalog.filter("appearance").map(\.route), [.appearance])
     }
 
@@ -95,19 +100,19 @@ final class SettingsCatalogTests: XCTestCase {
         XCTAssertEqual(SettingsCatalog.filter("stoken").map(\.route), [.vpn, .setup])
         XCTAssertEqual(SettingsCatalog.filter("openconnect").map(\.route), [.setup])
         XCTAssertEqual(SettingsCatalog.filter("brew").map(\.route), [.setup])
-        XCTAssertTrue(SettingsCatalog.filter("proxy").contains { $0.route == .policies })
-        XCTAssertTrue(SettingsCatalog.filter("url-test").contains { $0.route == .policies })
+        XCTAssertTrue(SettingsCatalog.filter("proxy").contains { $0.route == .traffic || $0.route == .routes })
+        XCTAssertTrue(SettingsCatalog.filter("url-test").contains { $0.route == .routes })
         // "ports" is only a keyword of Advanced.
         XCTAssertEqual(SettingsCatalog.filter("listener").map(\.route), [.advanced])
     }
 
     func testSearchTrimsAndReturnsNothingForUnknownTerms() {
-        XCTAssertEqual(SettingsCatalog.filter("  routing  ").map(\.route), [.routing])
+        XCTAssertEqual(SettingsCatalog.filter("  routing  ").map(\.route), [.routes])
         XCTAssertTrue(SettingsCatalog.filter("zzzz").isEmpty)
     }
 
     func testSearchIsDiacriticInsensitive() {
-        XCTAssertEqual(SettingsCatalog.filter("Routïng").map(\.route), [.routing])
+        XCTAssertEqual(SettingsCatalog.filter("Routïng").map(\.route), [.routes])
     }
 
     // MARK: Persistence
@@ -118,11 +123,41 @@ final class SettingsCatalogTests: XCTestCase {
         }
     }
 
+    func testNavigationHistoryBackForwardDeduplicatesAndTruncatesBranches() {
+        var history = SettingsNavigationHistory(initialRoute: .overview)
+        XCTAssertFalse(history.canGoBack)
+        XCTAssertFalse(history.canGoForward)
+
+        history.navigate(to: .traffic)
+        history.navigate(to: .routes, routeEditor: .rules)
+        history.navigate(to: .routes, routeEditor: .rules)
+        XCTAssertEqual(history.locations.count, 3, "revisiting the current route is not a new entry")
+        XCTAssertEqual(history.current.routeEditor, .rules)
+
+        XCTAssertEqual(history.goBack()?.section, .traffic)
+        XCTAssertTrue(history.canGoForward)
+        XCTAssertEqual(history.goForward()?.routeEditor, .rules)
+        XCTAssertEqual(history.goBack()?.section, .traffic)
+
+        history.navigate(to: .devices)
+        XCTAssertFalse(history.canGoForward, "branching after Back discards the old forward path")
+        XCTAssertEqual(history.locations.map(\.section), [.overview, .traffic, .devices])
+        XCTAssertNil(history.goForward())
+    }
+
+    func testLegacyEditorDeepLinkKeepsItsRoutesSubdestination() {
+        var history = SettingsNavigationHistory(initialRoute: .overview)
+        history.navigate(to: .policies)
+        XCTAssertEqual(history.current.section, .routes)
+        XCTAssertEqual(history.current.routeEditor, .policies)
+        XCTAssertEqual(history.current.persistedRoute, .policies)
+    }
+
     func testUnknownOrMissingStoredValueFallsBackToTheDefault() {
         XCTAssertEqual(SettingsCatalog.route(forStoredValue: nil), SettingsCatalog.defaultRoute)
         XCTAssertEqual(SettingsCatalog.route(forStoredValue: ""), SettingsCatalog.defaultRoute)
         XCTAssertEqual(SettingsCatalog.route(forStoredValue: "connectionDetail"), SettingsCatalog.defaultRoute)
-        XCTAssertEqual(SettingsCatalog.defaultRoute, .vpn)
+        XCTAssertEqual(SettingsCatalog.defaultRoute, .overview)
     }
 
     func testSettingsManagerPersistsAndRestoresTheSelectedPane() {

@@ -1,9 +1,32 @@
-# Settings window geometry (1.4.0)
+# Settings window geometry
 
 The Settings window is a `NavigationSplitView` in a `NSWindow` whose content is
 860×620 (min 800×560) with `.unifiedCompact` chrome. Three pieces of its
 geometry are load-bearing enough to be worth writing down, because all three
 were wrong once and all three are easy to "fix" back into being wrong.
+
+## Menu-bar-first workspace (2.2.0)
+
+TurtleDiver launches as an `LSUIElement` menu-bar app. Its status item opens one
+transient `NSPopover`; the single full Settings window is created only on
+request. The popover owns connection controls and compact status. Secondary
+click keeps the detailed status-menu actions available. Closing Settings leaves
+the menu-bar app running.
+
+Settings is the only full `NavigationSplitView`. Its searchable sidebar is the
+catalog's own order and grouping: **TurtleDiver** (Overview, Traffic, Routes,
+Profiles, Devices, History, Logs), **Connection** (VPN), **Application**
+(Appearance, Setup, Updates, Advanced). Routes contains the Routing, Rules,
+Rule Sets and Policies editors as subroutes; those editors have no second live
+copy.
+Old stored links to Dashboard, Policies, Rules, Routing and Rule Sets resolve
+to Traffic or the appropriate Routes subroute. View ⌘1–⌘7 opens those seven
+sections in the same Settings window; ⌘, remains the standard Settings command.
+
+The pane-by-pane accessibility measurements in §2–3 document the earlier
+Settings-only layout. The sidebar-width formula and unbordered toolbar spacer
+remain relevant; the old per-pane row positions are historical, not a claim
+that those panes still have separate sidebar rows.
 
 ## 1. Sidebar width
 

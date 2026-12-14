@@ -123,6 +123,77 @@ enum ShareState: Equatable {
     case failed(String)
 }
 
+/// The lifecycle of the second, tailnet-bound share listener.
+///
+/// Only shown while "Share with a device" is on (the row lives inside that
+/// block) and only when Tailscale is installed. `.notInstalled` is therefore
+/// also the value the state settles on when sharing is off, which keeps the
+/// row hidden.
+enum TailnetShareState: Equatable {
+    /// No Tailscale CLI was found; nothing tailnet-related is shown.
+    case notInstalled
+    /// Sharing is on, but the proxy engine is not running yet.
+    case waitingForEngine
+    /// Sharing and the engine are up, but the app does not report the VPN
+    /// tunnel as connected.
+    case waitingForTunnel
+    /// A status query is in flight and no answer has been applied yet.
+    case checking
+    /// The daemon answered, but its backend is not running.
+    case tailscaleNotRunning
+    /// Tailscale is running but reports no IPv4 address to bind.
+    case noAddress
+    /// The tailnet listener is serving at `host:port`, and the PAC names
+    /// `pacHost` (the MagicDNS name, when there is one).
+    case active(host: String, port: Int, pacHost: String)
+    /// A bind failure, with the message to show the user.
+    case failed(String)
+}
+
+/// The lifecycle of "Use this Mac as an exit node while the VPN is connected".
+///
+/// Deliberately separate from ``ShareState`` and ``TailnetShareState``: an exit
+/// node is a Tailscale setting changed with `tailscale set`, not a proxy
+/// listener, and it does not depend on either the engine or the share.
+enum ExitNodeState: Equatable {
+    /// The switch is off (or a reset is turning it off).
+    case off
+    /// The switch is on but no Tailscale CLI was found.
+    case notInstalled
+    /// The switch is on, but the app does not report the VPN as connected.
+    case waitingForTunnel
+    /// A status query is in flight and no answer has been applied yet.
+    case checking
+    /// This app has advertised the Mac and an admin has approved it.
+    case advertising
+    /// This app has advertised the Mac; an admin has not approved it yet.
+    case waitingForApproval
+    /// A `tailscale set` was refused, with the message to show the user.
+    case failed(String)
+}
+
+/// The Mac's own Tailscale user ID, readable from the network queue on which
+/// ``TailnetPeerGate`` evaluates whether a peer belongs to the same user.
+///
+/// The gate's closures are `@Sendable` and must not touch main-actor state, so
+/// the ID is copied here whenever a status answer is applied.
+private final class SelfUserIDHolder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stored: Int64?
+
+    var value: Int64? {
+        lock.lock()
+        defer { lock.unlock() }
+        return stored
+    }
+
+    func set(_ value: Int64?) {
+        lock.lock()
+        stored = value
+        lock.unlock()
+    }
+}
+
 // MARK: - Engine Controller
 
 /// App-side glue between the proxy engine and the rest of the app:
@@ -174,6 +245,14 @@ final class EngineController: ObservableObject {
     /// password changes it and a reset removes it.
     @Published private(set) var sharePACURL: String?
 
+    /// "Share over the tailnet" lifecycle. See ``TailnetShareState``.
+    @Published private(set) var tailnetShareState: TailnetShareState = .notInstalled
+    /// The PAC URL for the tailnet listener, or `nil` when it is not serving.
+    /// Carries the same password-derived token as ``sharePACURL``.
+    @Published private(set) var tailnetPACURL: String?
+    /// The exit-node lifecycle. See ``ExitNodeState``.
+    @Published private(set) var exitNodeState: ExitNodeState = .off
+
     // MARK: Collaborators
 
     let engine: ProxyEngine
@@ -195,6 +274,87 @@ final class EngineController: ObservableObject {
     /// prefers (`NWPathMonitor.availableInterfaces` order). Injected so tests
     /// can force "no network" (or a fixed address) without a real network.
     private let lanAddress: ([String]) -> String?
+
+    /// Where the Tailscale CLI lives, resolved lazily so a test can say "not
+    /// installed" and so an install that appears after launch is found.
+    private let tailscaleCLIPath: @Sendable () -> String?
+    /// Runs `tailscale` off the main actor. Injected so tests never touch the
+    /// binary (the real runner also refuses to run under XCTest).
+    private let tailscaleRunner: TailscaleCommandRunning
+    private let tailscaleTimeout: TimeInterval
+
+    /// How long a status answer — success or failure — is reused before the
+    /// next `tailscale status --json`. Internal seam: tests raise it after the
+    /// first answer when they need to count commands.
+    var tailscaleStatusRefreshInterval: TimeInterval = 30
+
+    private var tailscaleStatus: TailscaleStatus?
+    private var tailscaleStatusFailure: TailscaleCommandError?
+    private var tailscaleStatusDate: Date?
+    private var tailscaleStatusInFlight = false
+    /// Consecutive `status` timeouts tolerated while a previous answer is still
+    /// in hand. The command has a 3 s deadline and is polled every 30 s, so one
+    /// slow answer says nothing about the daemon; tearing the listener down for
+    /// it would drop every live connection too. A daemon that stays
+    /// unresponsive is still given up on, and any other failure is immediate.
+    private var consecutiveStatusTimeouts = 0
+    private let statusTimeoutTolerance = 2
+
+    /// The Mac's own Tailscale user ID, copied out of the main actor for the
+    /// gate's network-queue closures.
+    private let selfUser: SelfUserIDHolder
+    /// Admits a tailnet peer only when `whois` names the same Tailscale user as
+    /// this Mac. One gate, shared by both listeners' lifetimes: it caches owners
+    /// per address, and signing in as another user takes effect immediately.
+    private let peerGate: TailnetPeerGate
+
+    /// True exactly while this app has successfully run
+    /// `set --advertise-exit-node=true` and no successful `...=false` has
+    /// completed since. Level-triggered by ``reconcileExitNode()`` and never
+    /// derived from `ExitNodeOption`, because that field also covers an offer
+    /// made outside the app.
+    private var exitNodeAdvertising = false
+    private var exitNodeCommandInFlight = false
+    /// A reconcile arrived while a `set` was running; run one more when it
+    /// completes, so no state change is lost without ever running two at once.
+    private var exitNodeReconcileRequested = false
+    /// When a refused `set` may be retried. A permanent permission problem must
+    /// not become a subprocess loop on every reconcile.
+    private var exitNodeRetryAfter: Date?
+    /// Message from the last refused `set`. Kept so a failed withdrawal stays
+    /// visible even after the switch is turned off.
+    private var exitNodeLastFailure: String?
+    /// Consecutive refused `set`s. Automatic retries stop at
+    /// ``exitNodeMaxRetries``; the debt and the message stay either way.
+    private var exitNodeRetryAttempts = 0
+    /// Delay before retrying a refused `set`. Internal seam for tests; the
+    /// production value keeps a refusal from becoming a subprocess loop.
+    var exitNodeRetryDelay: TimeInterval = 60
+    private let exitNodeMaxRetries = 5
+    /// True once consecutive refusals reach ``exitNodeMaxRetries``: no reconcile
+    /// runs the command again until the user flips the switch or relaunches.
+    private var exitNodeRetriesExhausted: Bool { exitNodeRetryAttempts >= exitNodeMaxRetries }
+    /// The one scheduled retry for a refused/pending withdrawal.
+    private var exitNodeRetryTask: Task<Void, Never>?
+    /// The one periodic status refresh, alive while either switch is on.
+    private var tailscaleRefreshTask: Task<Void, Never>?
+    /// Set once ``shutdown()`` begins: no new `set` may be issued afterwards.
+    private var isShuttingDown = false
+    /// Signalled by the detached worker when the current `set` exits. It lets
+    /// `shutdown()` serialize its final withdrawal with an in-flight command
+    /// without waiting for the main-actor completion hop, which cannot run
+    /// while shutdown blocks the main thread.
+    private var exitNodeCommandSemaphore: DispatchSemaphore?
+    /// Monotonic (uptime-clock) deadline of the in-flight `set`: the child's
+    /// ``tailscaleTimeout`` plus ``exitNodeCommandCompletionGrace``. `shutdown()`
+    /// waits at most until then, so it never abandons a command that is still
+    /// inside the contract the worker runs under, and a wall-clock change cannot
+    /// stretch that wait.
+    private var exitNodeCommandDeadline: DispatchTime?
+    /// Time the detached worker may spend beyond ``tailscaleTimeout`` terminating
+    /// and reaping a killed child and signalling the semaphore. Internal seam for
+    /// tests; the production value matches the runner's reap grace.
+    var exitNodeCommandCompletionGrace: TimeInterval = 2
 
     /// Watches the network path so the share follows the Mac between Wi-Fi and
     /// Ethernet (and is re-established after a drop) without a poll timer.
@@ -243,13 +403,37 @@ final class EngineController: ObservableObject {
         secrets: SecretStore = KeychainBackedSecrets(),
         ruleSets: RuleSetStore? = nil,
         tunnel: TunnelStatusSource = LiveTunnelStatus(),
-        lanAddress: @escaping ([String]) -> String? = { LANAddress.primaryLANIPv4(preferredNames: $0) }
+        lanAddress: @escaping ([String]) -> String? = { LANAddress.primaryLANIPv4(preferredNames: $0) },
+        tailscaleCLIPath: @escaping @Sendable () -> String? = { TailscaleCLI.locate() },
+        tailscaleRunner: TailscaleCommandRunning = SystemTailscaleCommandRunner(),
+        tailscaleTimeout: TimeInterval = 3
     ) {
         self.profileManager = profileManager
         self.settings = settings
         self.secrets = secrets
         self.tunnel = tunnel
         self.lanAddress = lanAddress
+        self.tailscaleCLIPath = tailscaleCLIPath
+        self.tailscaleRunner = tailscaleRunner
+        self.tailscaleTimeout = tailscaleTimeout
+        let selfUser = SelfUserIDHolder()
+        self.selfUser = selfUser
+        self.peerGate = TailnetPeerGate(
+            selfUserID: { selfUser.value },
+            whoIs: { address in
+                guard let path = tailscaleCLIPath() else { return nil }
+                do {
+                    let result = try tailscaleRunner.run(
+                        executable: URL(fileURLWithPath: path),
+                        arguments: TailscaleCLI.whoIsArguments(ipAddress: address),
+                        timeout: tailscaleTimeout
+                    )
+                    return try TailscaleWhoIs.parse(result.stdout).ownerUserID
+                } catch {
+                    return nil
+                }
+            }
+        )
         self.ruleSets = ruleSets ?? RuleSetStore()
         self.systemProxy = systemProxy ?? SystemProxyManager(
             runner: SystemProxyManager.defaultRunner(adminPasswordProvider: {
@@ -290,13 +474,21 @@ final class EngineController: ObservableObject {
         // *before* that happens — otherwise the engine keeps serving with a
         // credential that no longer exists. `onResetBegan` runs synchronously,
         // so the listener is down before the reset can suspend.
+        //
+        // Chain whatever was installed before instead of replacing it: the
+        // remote-access controller uses the same two hooks, and whichever of
+        // the two is constructed last must not silently disable the other.
+        let previousResetBegan = settings.onResetBegan
         settings.onResetBegan = { [weak self] in
+            previousResetBegan?()
             self?.prepareForShareReset()
         }
         // Belt and braces: if anything brought a share back between the reset
         // beginning and its deletions, it is stopped here, while the credentials
         // are still in the Keychain but about to go.
+        let previousWillDelete = settings.onResetWillDeleteCredentials
         settings.onResetWillDeleteCredentials = { [weak self] in
+            await previousWillDelete?()
             self?.prepareForShareReset()
         }
 
@@ -315,6 +507,18 @@ final class EngineController: ObservableObject {
         // Establishes the initial share state (including `waitingForEngine` when
         // the setting is on but the engine is not).
         reconcileSharing()
+
+        // Launch recovery: a crash or force-quit skips the turn-off, so with the
+        // switch already on (or durable debt left by a refused/incomplete
+        // withdrawal), withdraw once before anything can advertise — even an
+        // exit node the user advertised by hand outside the app. The command is
+        // queued first; a reconcile that wants to advertise is deferred until it
+        // completes (see `runExitNodeCommand`), so the order is guaranteed.
+        if (settings.tailscaleExitNode || settings.exitNodeWithdrawalOwed),
+           tailscaleCLIPath() != nil {
+            runExitNodeCommand(false)
+        }
+        reconcileExitNode()
 
         // Load whatever is already cached (off the main thread) so cached rule
         // sets work with no network at all, then refresh the stale ones.
@@ -842,6 +1046,9 @@ final class EngineController: ObservableObject {
         // The listener follows the app-reported tunnel state. Once active, its
         // traffic follows the same VPN and DIRECT routing as the Mac.
         reconcileSharing()
+        // An exit node is only offered while the VPN is connected: a drop must
+        // withdraw it even when sharing is off.
+        reconcileExitNode()
     }
 
     /// The profile the engine should run: the user's saved profile, with the
@@ -964,6 +1171,9 @@ final class EngineController: ObservableObject {
         setSharePasswordError(nil)
         pushShareAccess()
         refreshSharePACURL()
+        // The tailnet URL carries the same password-derived token: regenerating
+        // must revoke it there too, not just on the LAN URL.
+        refreshTailnetPACURL()
     }
 
     /// Approves `address`, pushes the new allowed list to the engine and tells
@@ -990,18 +1200,30 @@ final class EngineController: ObservableObject {
         pushShareAccess()
     }
 
-    /// Hands the engine the current credentials and allow-list. A no-op when the
-    /// password cannot be resolved — ``sharePasswordError`` already says why.
+    /// Hands whichever shared listeners are serving the current credentials and
+    /// allow-list. A no-op for a listener that is not up, and for everything when
+    /// the password cannot be resolved — ``sharePasswordError`` already says why.
     private func pushShareAccess() {
         guard !settings.isResetting,
-              case .active = shareState,
               let password = ensureSharePassword() else { return }
-        engine.updateShareAccess(
-            username: shareUsername,
-            password: password,
-            allowedClients: shareAllowedClientSet,
-            tunnelMode: shareTunnelMode
-        )
+        if case .active = shareState {
+            engine.updateShareAccess(
+                username: shareUsername,
+                password: password,
+                allowedClients: shareAllowedClientSet,
+                tunnelMode: shareTunnelMode
+            )
+        }
+        if case .active = tailnetShareState, engine.tailnetSharingAddress != nil {
+            // The tailnet listener admits by Tailscale owner only: the LAN
+            // allow-list is not carried over (see `reconcileTailnetShare`).
+            engine.updateTailnetShareAccess(
+                username: shareUsername,
+                password: password,
+                allowedClients: [],
+                tunnelMode: shareTunnelMode
+            )
+        }
     }
 
     /// Pulls the engine's current refused-client list into the published state.
@@ -1024,19 +1246,28 @@ final class EngineController: ObservableObject {
         )
     }
 
-    /// Brings the running share in line with the setting, the engine, the tunnel,
-    /// the network and the allowed-client list. Idempotent; every place one of
-    /// those can change calls it.
+    /// Brings both shared listeners in line with the setting, the engine, the
+    /// tunnel, the network, the allowed-client list and Tailscale's status.
+    /// Idempotent; every place one of those can change calls it.
     ///
     /// The order of the guards is the policy:
-    /// - off in settings → `off`;
-    /// - engine down → `waitingForEngine`;
-    /// - app-reported tunnel down → `waitingForTunnel`;
-    /// - no running HTTP listener → `failed`;
-    /// - no LAN address → `noNetwork`;
-    /// - unreadable/unwritable share password → `failed`;
-    /// - otherwise start (or keep) a listener and report `active`/`failed`.
+    /// - reset / off in settings → both `off`;
+    /// - engine down → both `waitingForEngine`;
+    /// - app-reported tunnel down → both `waitingForTunnel`;
+    /// - no running HTTP listener → both `failed`;
+    /// - unreadable/unwritable share password → both `failed`;
+    /// - no LAN address → the LAN listener stops and reports `noNetwork`; the
+    ///   tailnet listener is decided independently below;
+    /// - otherwise start (or keep) each listener and report `active`/`failed`
+    ///   separately, so one bind failure cannot take the other down.
     func reconcileSharing() {
+        // Ask for a fresh Tailscale answer first. Both the tailnet decision and
+        // the exit-node reconcile need it, and this call is what coalesces a
+        // storm of reconciles into one subprocess (see
+        // `refreshTailscaleStatusIfNeeded()`).
+        refreshTailscaleStatusIfNeeded()
+        updateTailscaleRefreshLoop()
+
         // Fail-closed first, and before every other guard: a reset is deleting
         // the credentials a share is bound to, so a reconcile that arrives
         // mid-reset (a stale publisher event, a network tick) must not start
@@ -1044,21 +1275,25 @@ final class EngineController: ObservableObject {
         guard !settings.isResetting else {
             stopSharing()
             setShareState(.off)
+            setTailnetShareState(.notInstalled)
             return
         }
         guard settings.shareWithDevice else {
             stopSharing()
             setShareState(.off)
+            setTailnetShareState(.notInstalled)
             return
         }
         guard engineRunning else {
             stopSharing()
             setShareState(.waitingForEngine)
+            setTailnetShareState(.waitingForEngine)
             return
         }
         guard vpnConnected else {
             stopSharing()
             setShareState(.waitingForTunnel)
+            setTailnetShareState(.waitingForTunnel)
             return
         }
         // The port must come from the listener the engine is *actually* bound
@@ -1068,19 +1303,32 @@ final class EngineController: ObservableObject {
         guard let port = engine.listeningPorts.http else {
             stopSharing()
             setShareState(.failed("The HTTP listener is off."))
-            return
-        }
-        guard let host = lanAddress(preferredLANInterfaceNames) else {
-            stopSharing()
-            setShareState(.noNetwork)
+            setTailnetShareState(.failed("The HTTP listener is off."))
             return
         }
         guard let password = ensureSharePassword() else {
+            let message = sharePasswordError ?? "The share password is unavailable."
             stopSharing()
-            setShareState(.failed(sharePasswordError ?? "The share password is unavailable."))
+            setShareState(.failed(message))
+            setTailnetShareState(.failed(message))
             return
         }
 
+        // From here the two listeners are independent: a LAN address that
+        // cannot be looked up or bound must not take the tailnet listener
+        // down, and a tailnet bind failure must leave the LAN share alone.
+        if let host = lanAddress(preferredLANInterfaceNames) {
+            reconcileLANShare(host: host, port: port, password: password)
+        } else {
+            stopLANShare()
+            setShareState(.noNetwork)
+        }
+        reconcileTailnetShare(port: port, password: password)
+    }
+
+    /// Starts, keeps or reports the LAN listener. Never touches the tailnet
+    /// listener: the caller decides both independently.
+    private func reconcileLANShare(host: String, port: Int, password: String) {
         // Already sharing this exact listener: keep the connections, but push a
         // changed allowed-client list so approving a device takes effect at once.
         if case .active(let currentHost, let currentPort) = shareState,
@@ -1113,24 +1361,39 @@ final class EngineController: ObservableObject {
         }
     }
 
-    /// Stops a running share and clears the refused-client list. Cheap and safe
-    /// when nothing is sharing.
-    private func stopSharing() {
+    /// Stops only the LAN listener and clears its PAC URL. The refused-client
+    /// list is left alone: the tailnet listener may still be serving and its
+    /// refusals are just as worth showing.
+    private func stopLANShare() {
         if sharingActive { engine.stopSharing() }
-        if !shareRefusedClients.isEmpty { shareRefusedClients = [] }
         setSharePACURL(nil)
     }
 
+    /// Stops both listeners and clears the refused-client list and both PAC
+    /// URLs. Cheap and safe when nothing is sharing.
+    private func stopSharing() {
+        if sharingActive { engine.stopSharing() }
+        if tailnetSharingActive { engine.stopTailnetSharing() }
+        if !shareRefusedClients.isEmpty { shareRefusedClients = [] }
+        setSharePACURL(nil)
+        setTailnetPACURL(nil)
+    }
+
     /// Torn down before "Reset all settings" deletes the credentials the share
-    /// is holding: the listener goes, and so does the in-memory copy of the
+    /// is holding: the listeners go, and so does the in-memory copy of the
     /// password the user can still see on screen.
+    ///
+    /// Also requests the exit-node withdrawal here, because nothing that runs
+    /// asynchronously is guaranteed to run after a reset begins.
     ///
     /// Called synchronously from `SettingsManager.beginReset()` and again from
     /// the awaited teardown hook, so a share that somehow came back between the
     /// two is stopped before the Keychain item disappears.
     private func prepareForShareReset() {
+        if exitNodeAdvertising || settings.exitNodeWithdrawalOwed { runExitNodeCommand(false) }
         stopSharing()
         setShareState(.off)
+        setTailnetShareState(.notInstalled)
         cachedSharePassword = nil
         setSharePasswordError(nil)
     }
@@ -1220,6 +1483,18 @@ final class EngineController: ObservableObject {
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in self?.reconcileSharing() }
             .store(in: &cancellables)
+        // The exit-node switch is level-triggered and independent of sharing:
+        // flipping it reconciles that side only, never the proxy listeners.
+        settings.$tailscaleExitNode
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                // Flipping the switch is the user asking again: it re-arms the
+                // automatic retries a run of refusals used up.
+                self?.exitNodeRetryAttempts = 0
+                self?.exitNodeRetryAfter = nil
+                self?.reconcileExitNode()
+            }
+            .store(in: &cancellables)
         // The end of a reset is the one moment a reconcile is *supposed* to run
         // again, and the intent is already off by then, so it settles on `.off`.
         settings.$isResetting
@@ -1239,19 +1514,496 @@ final class EngineController: ObservableObject {
                 // share only when the address it is bound to changed. The gates
                 // are read here, at handling time, not when the update arrived.
                 guard let self,
-                      self.settings.shareWithDevice,
+                      self.settings.shareWithDevice || self.settings.tailscaleExitNode,
                       !self.settings.isResetting else { return }
+                // A new path can change both the LAN address and the tailnet
+                // answer (e.g. Tailscale coming up as an interface).
+                self.refreshTailscaleStatusIfNeeded()
                 self.reconcileSharing()
+                self.reconcileExitNode()
             }
         }
         pathMonitor.start(queue: pathMonitorQueue)
+    }
+
+    // MARK: Tailscale
+
+    /// Whether a usable Tailscale CLI exists. The Dashboard hides both
+    /// Tailscale controls when it does not.
+    var isTailscaleInstalled: Bool { tailscaleCLIPath() != nil }
+
+    /// Starts, keeps or reports the tailnet listener. Called only after the LAN
+    /// decision, and never touches the LAN listener.
+    private func reconcileTailnetShare(port: Int, password: String) {
+        guard tailscaleCLIPath() != nil else {
+            stopTailnetShare()
+            setTailnetShareState(.notInstalled)
+            return
+        }
+        guard let status = tailscaleStatus else {
+            stopTailnetShare()
+            if let failure = tailscaleStatusFailure {
+                switch failure {
+                case .failed:
+                    // A non-zero `status` almost always means the daemon is not
+                    // running; a launch failure or a timeout says something else.
+                    setTailnetShareState(.tailscaleNotRunning)
+                default:
+                    setTailnetShareState(.failed(failure.errorDescription ?? "Tailscale could not be queried."))
+                }
+            } else {
+                setTailnetShareState(.checking)
+            }
+            return
+        }
+        guard status.isRunning else {
+            stopTailnetShare()
+            setTailnetShareState(.tailscaleNotRunning)
+            return
+        }
+        guard let address = status.selfIPv4 else {
+            stopTailnetShare()
+            setTailnetShareState(.noAddress)
+            return
+        }
+        let pacHost = status.selfDNSName ?? address
+
+        // Same address, port and PAC host: keep every connection, but push a
+        // changed password straight into the running listener. A changed PAC
+        // host (the Mac was renamed, or MagicDNS was toggled) must restart the
+        // listener instead: the phone's setup URL and PAC name the old host, and
+        // those cannot be corrected without rebuilding the listener's state.
+        // The allow-list stays empty: the tailnet listener's only address-based
+        // admission is the Tailscale owner check, not the LAN allow-list.
+        if case .active(let currentHost, let currentPort, let currentPACHost) = tailnetShareState,
+           currentHost == address, currentPort == port, currentPACHost == pacHost,
+           engine.tailnetSharingAddress != nil {
+            engine.updateTailnetShareAccess(
+                username: shareUsername,
+                password: password,
+                allowedClients: [],
+                tunnelMode: shareTunnelMode
+            )
+            refreshTailnetPACURL()
+            return
+        }
+
+        let gate = peerGate
+        do {
+            try engine.startTailnetSharing(TailnetShareConfiguration(
+                host: address,
+                port: port,
+                pacHost: pacHost,
+                username: shareUsername,
+                password: password,
+                allowedClients: [],
+                tunnelMode: shareTunnelMode,
+                isSameUser: { address in gate.isSameUser(address) }
+            ))
+            setTailnetShareState(.active(host: address, port: port, pacHost: pacHost))
+            refreshTailnetPACURL()
+            refreshRefusedClients()
+        } catch {
+            stopTailnetShare()
+            setTailnetShareState(.failed(error.localizedDescription))
+        }
+    }
+
+    /// Stops only the tailnet listener and clears its PAC URL.
+    private func stopTailnetShare() {
+        if tailnetSharingActive { engine.stopTailnetSharing() }
+        setTailnetPACURL(nil)
+    }
+
+    private var tailnetSharingActive: Bool {
+        if case .active = tailnetShareState { return true }
+        return engine.tailnetSharingAddress != nil
+    }
+
+    /// Recomputes the tailnet PAC URL from the serving listener and the cached
+    /// password. The token is the same one the LAN URL uses, so the two rotate
+    /// together.
+    private func refreshTailnetPACURL() {
+        guard case .active(_, let port, let pacHost) = tailnetShareState,
+              let password = cachedSharePassword else {
+            setTailnetPACURL(nil)
+            return
+        }
+        setTailnetPACURL(SharePACGenerator.pacURL(host: pacHost, port: port, password: password))
+    }
+
+    private func setTailnetPACURL(_ url: String?) {
+        if tailnetPACURL != url { tailnetPACURL = url }
+    }
+
+    private func setTailnetShareState(_ state: TailnetShareState) {
+        if tailnetShareState != state { tailnetShareState = state }
+    }
+
+    /// Starts a `tailscale status --json` refresh when one is warranted, and
+    /// otherwise does nothing.
+    ///
+    /// Runs only with a CLI, at least one of the two switches on, and a cached
+    /// answer older than ``tailscaleStatusRefreshInterval``. Failures are cached
+    /// exactly like successes: a reconcile storm after a daemon that is simply
+    /// not there must not become a subprocess storm. There is no timer —
+    /// reconciles drive every refresh, and each reconcile calls this first.
+    private func refreshTailscaleStatusIfNeeded() {
+        guard !isShuttingDown else { return }
+        guard let path = tailscaleCLIPath() else { return }
+        guard settings.shareWithDevice || settings.tailscaleExitNode else { return }
+        guard !settings.isResetting else { return }
+        guard !tailscaleStatusInFlight else { return }
+        if let date = tailscaleStatusDate,
+           Date().timeIntervalSince(date) < tailscaleStatusRefreshInterval {
+            return
+        }
+
+        tailscaleStatusInFlight = true
+        let runner = tailscaleRunner
+        let timeout = tailscaleTimeout
+        let executable = URL(fileURLWithPath: path)
+        Task { @MainActor [weak self] in
+            let outcome = await Task.detached(priority: .utility) { () -> Result<TailscaleStatus, TailscaleCommandError> in
+                do {
+                    let result = try runner.run(
+                        executable: executable,
+                        arguments: TailscaleCLI.statusArguments,
+                        timeout: timeout
+                    )
+                    return .success(try TailscaleStatus.parse(result.stdout))
+                } catch let error as TailscaleCommandError {
+                    return .failure(error)
+                } catch {
+                    return .failure(.launchFailed(error.localizedDescription))
+                }
+            }.value
+            guard let self else { return }
+            self.applyTailscaleStatus(outcome)
+        }
+    }
+
+    /// Applies one status answer on the main actor, then reconciles both sides
+    /// from it. The user ID is copied into the lock-protected holder first so
+    /// the gate's network-queue closures can read it.
+    private func applyTailscaleStatus(_ outcome: Result<TailscaleStatus, TailscaleCommandError>) {
+        tailscaleStatusInFlight = false
+        tailscaleStatusDate = Date()
+        switch outcome {
+        case .success(let status):
+            consecutiveStatusTimeouts = 0
+            tailscaleStatus = status
+            tailscaleStatusFailure = nil
+            selfUser.set(status.selfUserID)
+        case .failure(let error):
+            if error == .timedOut, tailscaleStatus != nil,
+               consecutiveStatusTimeouts < statusTimeoutTolerance {
+                // A slow answer with a good previous one: keep the status and the
+                // cached self user, and remember how many in a row this was.
+                consecutiveStatusTimeouts += 1
+            } else {
+                consecutiveStatusTimeouts = 0
+                tailscaleStatus = nil
+                tailscaleStatusFailure = error
+                selfUser.set(nil)
+            }
+        }
+        reconcileSharing()
+        reconcileExitNode()
+    }
+
+    /// Brings the exit-node advertisement in line with the switch, Tailscale and
+    /// the tunnel. Level-triggered: ``exitNodeAdvertising`` records what this app
+    /// last successfully did, and every reconcile drives that toward what the
+    /// current state asks for.
+    func reconcileExitNode() {
+        if isShuttingDown { return }
+        refreshTailscaleStatusIfNeeded()
+        updateTailscaleRefreshLoop()
+
+        let wantsExitNode = settings.tailscaleExitNode && !settings.isResetting
+        let cliInstalled = tailscaleCLIPath() != nil
+
+        // The turn-off half: whenever the conditions that justify advertising
+        // stop holding, withdraw an offer this app made *or may still owe* — a
+        // crash between a command and its completion leaves the durable marker
+        // set. A refused withdrawal keeps its message visible and is retried on
+        // a bounded back-off instead of looping immediately.
+        if !wantsExitNode || !cliInstalled || !vpnConnected {
+            let withdrawalOwed = exitNodeAdvertising || settings.exitNodeWithdrawalOwed
+            if withdrawalOwed {
+                if exitNodeRetriesExhausted || (exitNodeRetryAfter.map { Date() < $0 } ?? false) {
+                    if let message = exitNodeLastFailure {
+                        setExitNodeState(.failed(message))
+                    }
+                    scheduleExitNodeRetry()
+                    return
+                }
+                runExitNodeCommand(false)
+                // The command is asynchronous and its outcome is not known yet.
+                // Keep a previous failure on screen instead of claiming success.
+                if let message = exitNodeLastFailure {
+                    setExitNodeState(.failed(message))
+                }
+                return
+            }
+            exitNodeLastFailure = nil
+            exitNodeRetryAfter = nil
+            exitNodeRetryAttempts = 0
+            if !wantsExitNode {
+                setExitNodeState(.off)
+            } else if !cliInstalled {
+                setExitNodeState(.notInstalled)
+            } else {
+                setExitNodeState(.waitingForTunnel)
+            }
+            return
+        }
+
+        guard let status = tailscaleStatus else {
+            // Never advertise before knowing Tailscale runs. A failed query is an
+            // answer; a not-yet-answered one is merely `checking`.
+            if tailscaleStatusFailure != nil {
+                setExitNodeState(.failed("Tailscale is not running."))
+            } else {
+                setExitNodeState(.checking)
+            }
+            return
+        }
+        guard status.isRunning else {
+            setExitNodeState(.failed("Tailscale is not running."))
+            return
+        }
+
+        guard !exitNodeAdvertising else {
+            setExitNodeState(status.selfOffersExitNode ? .advertising : .waitingForApproval)
+            return
+        }
+
+        // A refused command backs off with a bounded number of automatic tries.
+        // Once they are used up, the periodic status refresh must not keep
+        // re-running it either; only flipping the switch re-arms it.
+        if exitNodeRetriesExhausted || (exitNodeRetryAfter.map { Date() < $0 } ?? false) {
+            scheduleExitNodeRetry()
+            return
+        }
+
+        runExitNodeCommand(true)
+        if case .failed = exitNodeState {} else { setExitNodeState(.checking) }
+    }
+
+    /// Runs one `tailscale set --advertise-exit-node=…` off the main actor.
+    ///
+    /// Only one may be in flight: a reconcile that arrives meanwhile is
+    /// remembered and run once more on completion, so the final command always
+    /// reflects the latest state and two `set`s never interleave. The durable
+    /// debt marker is written **before** dispatch, so a crash at any point after
+    /// this leaves the next launch knowing a withdrawal is owed.
+    private func runExitNodeCommand(_ advertising: Bool) {
+        guard !isShuttingDown else { return }
+        guard !exitNodeCommandInFlight else {
+            exitNodeReconcileRequested = true
+            return
+        }
+        guard let path = tailscaleCLIPath() else { return }
+
+        settings.exitNodeWithdrawalOwed = true
+
+        exitNodeCommandInFlight = true
+        let semaphore = DispatchSemaphore(value: 0)
+        exitNodeCommandSemaphore = semaphore
+        let runner = tailscaleRunner
+        let timeout = tailscaleTimeout
+        exitNodeCommandDeadline = .now() + (timeout + exitNodeCommandCompletionGrace)
+        let executable = URL(fileURLWithPath: path)
+        let arguments = TailscaleCLI.advertiseExitNodeArguments(advertising)
+        // Start the child on a background task *directly*, not through a
+        // main-actor hop: `shutdown()` blocks the main thread waiting for this
+        // semaphore, and a main-actor-scheduled body could never run while it
+        // does. The detached body signals even when the app is tearing down.
+        let work = Task.detached(priority: .utility) { () -> Result<Void, TailscaleCommandError> in
+            defer { semaphore.signal() }
+            do {
+                _ = try runner.run(executable: executable, arguments: arguments, timeout: timeout)
+                return .success(())
+            } catch let error as TailscaleCommandError {
+                return .failure(error)
+            } catch {
+                return .failure(.launchFailed(error.localizedDescription))
+            }
+        }
+        Task { @MainActor [weak self] in
+            let outcome = await work.value
+            guard let self else { return }
+            self.finishExitNodeCommand(advertising: advertising, outcome: outcome)
+        }
+    }
+
+    /// Applies one completed `set`. Success moves ``exitNodeAdvertising``; a
+    /// refusal leaves it as it was, surfaces the message and arms one delayed,
+    /// bounded retry.
+    private func finishExitNodeCommand(
+        advertising: Bool,
+        outcome: Result<Void, TailscaleCommandError>
+    ) {
+        exitNodeCommandInFlight = false
+        exitNodeCommandSemaphore = nil
+        exitNodeCommandDeadline = nil
+        // A teardown has fenced new commands: from here on its synchronous
+        // withdrawal — or, when this command outlived its deadline, the durable
+        // marker alone — owns the final state and the debt.
+        if isShuttingDown { return }
+
+        switch outcome {
+        case .success:
+            exitNodeAdvertising = advertising
+            exitNodeRetryAfter = nil
+            exitNodeRetryAttempts = 0
+            exitNodeLastFailure = nil
+            if advertising {
+                // The status we hold predates the flag: force the next reconcile
+                // to fetch a fresh one, and take the state from that answer.
+                tailscaleStatusDate = nil
+                setExitNodeState(tailscaleStatus?.selfOffersExitNode == true ? .advertising : .waitingForApproval)
+            } else {
+                // The one place the durable debt is cleared.
+                settings.exitNodeWithdrawalOwed = false
+            }
+        case .failure(let error):
+            let message = error.errorDescription ?? error.localizedDescription
+            exitNodeLastFailure = message
+            exitNodeRetryAttempts += 1
+            exitNodeRetryAfter = Date().addingTimeInterval(exitNodeRetryDelay)
+            setExitNodeState(.failed(message))
+            scheduleExitNodeRetry()
+        }
+
+        let rerun = exitNodeReconcileRequested
+        exitNodeReconcileRequested = false
+        reconcileExitNode()
+        if rerun { reconcileExitNode() }
+    }
+
+    /// Arms the single delayed retry for a refused/pending withdrawal.
+    ///
+    /// Bounded: after ``exitNodeMaxRetries`` consecutive refusals no new timer is
+    /// armed, but the failure message and the durable debt remain so the next
+    /// launch still withdraws. The timer is what makes a pending withdrawal
+    /// actually retried while the app keeps running.
+    private func scheduleExitNodeRetry() {
+        guard !isShuttingDown, !settings.isResetting else { return }
+        guard exitNodeRetryAttempts < exitNodeMaxRetries else { return }
+        guard let fireAt = exitNodeRetryAfter else { return }
+        let delay = max(0, fireAt.timeIntervalSinceNow)
+        exitNodeRetryTask?.cancel()
+        exitNodeRetryTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+            guard !Task.isCancelled, let self else { return }
+            self.exitNodeRetryTask = nil
+            self.reconcileExitNode()
+        }
+    }
+
+    /// Keeps exactly one periodic status refresh alive while either switch is on,
+    /// so an approval or a Tailscale reconfiguration is noticed without waiting
+    /// for an unrelated tunnel or network event. It goes through
+    /// ``refreshTailscaleStatusIfNeeded()``, so an in-flight or recently answered
+    /// query is coalesced rather than duplicated.
+    private func updateTailscaleRefreshLoop() {
+        let needed = (settings.shareWithDevice || settings.tailscaleExitNode)
+            && !settings.isResetting && !isShuttingDown
+        guard needed, tailscaleCLIPath() != nil else {
+            tailscaleRefreshTask?.cancel()
+            tailscaleRefreshTask = nil
+            return
+        }
+        guard tailscaleRefreshTask == nil else { return }
+        tailscaleRefreshTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                // Do not hold `self` across the sleep: the task is stored on the
+                // controller, and a strong binding here would keep it alive.
+                let interval = max(self?.tailscaleStatusRefreshInterval ?? 30, 1)
+                try? await Task.sleep(nanoseconds: UInt64(interval * 1_000_000_000))
+                guard !Task.isCancelled, let self else { return }
+                guard (self.settings.shareWithDevice || self.settings.tailscaleExitNode),
+                      !self.settings.isResetting, !self.isShuttingDown else { return }
+                self.refreshTailscaleStatusIfNeeded()
+                self.reconcileSharing()
+                self.reconcileExitNode()
+            }
+        }
+    }
+
+    private func setExitNodeState(_ state: ExitNodeState) {
+        if exitNodeState != state { exitNodeState = state }
     }
 
     // MARK: Shutdown
 
     /// Called from `applicationWillTerminate`: restore system proxy first so
     /// an app teardown can't strand the user's network settings.
+    ///
+    /// Bounded: at most one in-flight `set`'s deadline plus one short withdrawal,
+    /// and nothing new is dispatched after this returns.
     func shutdown() {
+        // Fence first: a publisher, a retry timer or a completion that lands from
+        // here on must not issue another `set`.
+        isShuttingDown = true
+        tailscaleRefreshTask?.cancel()
+        tailscaleRefreshTask = nil
+        exitNodeRetryTask?.cancel()
+        exitNodeRetryTask = nil
+
+        // Serialize with any enable already in flight. The detached worker
+        // signals this semaphore when the child exits; the main-actor completion
+        // cannot run while shutdown blocks the main thread, which is exactly why
+        // the durable debt marker — written before every command — is what tells
+        // us a withdrawal may be owed. The wait is measured against the command's
+        // own monotonic deadline (child timeout + the worker's termination grace)
+        // rather than a fixed guess, so a `set` still inside its contract is never
+        // abandoned halfway.
+        let commandFinished: Bool
+        if let semaphore = exitNodeCommandSemaphore {
+            let deadline = exitNodeCommandDeadline
+                ?? (.now() + (tailscaleTimeout + exitNodeCommandCompletionGrace))
+            commandFinished = semaphore.wait(timeout: deadline) == .success
+        } else {
+            commandFinished = true
+        }
+
+        let withdrawalOwed = exitNodeAdvertising || settings.exitNodeWithdrawalOwed
+        if withdrawalOwed {
+            // Written before every command and cleared only by a successful
+            // withdrawal: assert it again before dispatching the one below, and
+            // keep it when that command is skipped.
+            settings.exitNodeWithdrawalOwed = true
+        }
+
+        // Nothing runs after this method returns, so the withdrawal is
+        // synchronous with a short deadline. A command that outlived its own
+        // deadline is *not* raced: its `set` could land after this withdrawal and
+        // re-advertise the node, and clearing the marker then would hide a live
+        // advertisement from the next launch. Skipping the command leaves the
+        // marker set, so the next launch withdraws. The marker also stays set
+        // when this command is refused: only success clears it.
+        if commandFinished, withdrawalOwed, let path = tailscaleCLIPath() {
+            let succeeded: Bool
+            do {
+                _ = try tailscaleRunner.run(
+                    executable: URL(fileURLWithPath: path),
+                    arguments: TailscaleCLI.advertiseExitNodeArguments(false),
+                    timeout: 2
+                )
+                succeeded = true
+            } catch {
+                succeeded = false
+            }
+            if succeeded {
+                settings.exitNodeWithdrawalOwed = false
+                exitNodeAdvertising = false
+            }
+        }
+
         // Identical to an explicit stop: point macOS away from the listener we
         // are about to close, keep the stored intent, and leave the published
         // state consistent — a stale `engineRunning = true` let a stopped

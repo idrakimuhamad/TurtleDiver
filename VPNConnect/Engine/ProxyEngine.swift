@@ -123,7 +123,6 @@ public final class RequestLog: @unchecked Sendable {
     @discardableResult
     public func append(_ entry: RequestEntry) -> RequestEntry {
         lock.lock()
-        var entry = entry
         entries.append(entry)
         byID[entry.id] = entries.count - 1
         trimIfNeededLocked()
@@ -265,7 +264,8 @@ public final class RelayRegistry: @unchecked Sendable {
 /// How the LAN ("share with a device") listener is set up: which address to
 /// bind, and the credential/allow-list that admits a phone on the same Wi-Fi.
 public struct ShareConfiguration: Equatable, Sendable {
-    /// LAN IPv4 to bind, e.g. "192.168.1.20".
+    /// The IPv4 address to bind: the LAN address for the LAN listener, or the
+    /// Mac's tailnet address for the tailnet listener, e.g. "192.168.1.20".
     public var host: String
     /// Same number as the loopback HTTP port (the phone is configured to it).
     public var port: Int
@@ -294,12 +294,60 @@ public struct ShareConfiguration: Equatable, Sendable {
     }
 }
 
-/// A client the shared listener turned away for want of valid credentials.
-/// In-memory bookkeeping (most recent refusal first), never persisted.
+/// How the tailnet ("share over Tailscale") listener is set up: which tailnet
+/// address to bind, the PAC host the device dials, the credential/allow-list,
+/// and the caller-supplied same-user check that admits a device on the tailnet.
+public struct TailnetShareConfiguration: Sendable {
+    /// The Mac's tailnet IPv4 address to bind, e.g. "100.101.102.103".
+    public var host: String
+    /// Same number as the loopback HTTP port (the phone is configured to it).
+    public var port: Int
+    /// The host the served PAC names for the phone to dial: the MagicDNS name
+    /// when there is one, else `host`.
+    public var pacHost: String
+    public var username: String
+    public var password: String
+    public var allowedClients: Set<String>
+    public var tunnelMode: SharePACGenerator.TunnelMode
+    /// The sole admission check for the tailnet listener: a peer address is
+    /// forwarded to only when this returns true for it. The allow-list and Basic
+    /// credentials are not a fallback, so a peer they would admit is still
+    /// refused without a positive verdict here. Called on a network I/O queue;
+    /// it may block briefly and must be thread-safe and fail closed.
+    public var isSameUser: @Sendable (String) -> Bool
+
+    public init(
+        host: String,
+        port: Int,
+        pacHost: String,
+        username: String,
+        password: String,
+        allowedClients: Set<String>,
+        tunnelMode: SharePACGenerator.TunnelMode,
+        isSameUser: @escaping @Sendable (String) -> Bool
+    ) {
+        self.host = host
+        self.port = port
+        self.pacHost = pacHost
+        self.username = username
+        self.password = password
+        self.allowedClients = allowedClients
+        self.tunnelMode = tunnelMode
+        self.isSameUser = isSameUser
+    }
+}
+
+/// A client a shared listener turned away: for want of valid credentials on the
+/// LAN listener, or for want of the Mac owner's tailnet identity on the tailnet
+/// listener. In-memory bookkeeping (most recent refusal first), never persisted.
 public struct RefusedClient: Equatable, Sendable {
     public let address: String
     public let lastAttempt: Date
     public let attempts: Int
+    /// True when the tailnet listener refused this peer; false for the LAN
+    /// listener. The same address can be refused by both, and the two refusals
+    /// need different remedies, so they are recorded separately.
+    public let viaTailnet: Bool
 }
 
 // MARK: - ProxyEngine
@@ -333,6 +381,10 @@ public final class ProxyEngine: @unchecked Sendable {
     /// Live shared (LAN) listener, if sharing is on.
     private var shareServer: HTTPProxyServer?
     private var shareConfig: ShareConfiguration?
+    /// Live tailnet listener, if "share over Tailscale" is on. Independent of
+    /// the LAN listener: each can run without the other.
+    private var tailnetServer: HTTPProxyServer?
+    private var tailnetConfig: TailnetShareConfiguration?
     /// Refused shared clients, most recent first (cap ~20).
     private var refusedStorage: [RefusedClient] = []
 
@@ -415,7 +467,9 @@ public final class ProxyEngine: @unchecked Sendable {
                 password: config.password,
                 allowedClients: config.allowedClients
             ),
-            onRefusedClient: { [weak self] address in self?.recordRefusal(address) },
+            onRefusedClient: { [weak self] address in
+                self?.recordRefusal(address, viaTailnet: false)
+            },
             // Generated per fetch, from the engine's current profile and
             // policy selections, so a rule edit is live on the device's next
             // refresh. Weak: the engine owns the server.
@@ -471,6 +525,99 @@ public final class ProxyEngine: @unchecked Sendable {
         lock.withLock { shareConfig.map { ($0.host, $0.port) } }
     }
 
+    // MARK: Tailnet sharing
+
+    /// Starts (or replaces) the tailnet listener: a second shared HTTP listener
+    /// bound to the Mac's Tailscale address so a phone on the tailnet can route
+    /// through this Mac's VPN. It shares the engine's matcher, policy store,
+    /// relay registry and request log with the LAN listener, but admits a peer
+    /// only when `config.isSameUser` vouches for it: the allow-list and Basic
+    /// credentials do not widen that. The LAN listener (`startSharing`) is not
+    /// affected.
+    ///
+    /// Throws if the address cannot be bound; any previous tailnet listener is
+    /// torn down first, since a replacement almost always reuses the same port.
+    /// The new listener is published only after the bind succeeds, so a failure
+    /// leaves no half-started state behind.
+    public func startTailnetSharing(_ config: TailnetShareConfiguration) throws {
+        stopTailnetSharing()
+        let server = HTTPProxyServer(
+            matcher: matcher,
+            policyStore: policyStore,
+            requestLog: requestLog,
+            relayRegistry: relayRegistry,
+            acceptQueue: DispatchQueue(label: "com.turtlediver.engine.http.tailnet-share.accept", qos: .userInitiated),
+            accessPolicy: ProxyAccessPolicy(
+                username: config.username,
+                password: config.password,
+                allowedClients: config.allowedClients
+            ),
+            onRefusedClient: { [weak self] address in
+                self?.recordRefusal(address, viaTailnet: true)
+            },
+            // Generated per fetch, from the engine's current profile and policy
+            // selections, naming `pacHost` (MagicDNS) rather than the bind
+            // address the phone cannot necessarily reach. Weak: the engine owns
+            // the server.
+            pacProvider: { [weak self] in self?.tailnetSharePACDocument() },
+            // Stored on the listener, not in the policy: an `updateAccessPolicy`
+            // hot-swap replaces the policy wholesale and must not drop the
+            // (possibly slow) same-user check.
+            admitPeer: config.isSameUser
+        )
+        try server.start(host: config.host, port: config.port)
+        lock.lock()
+        tailnetServer = server
+        tailnetConfig = config
+        lock.unlock()
+    }
+
+    /// Hot-swaps the tailnet listener's credentials, allow-list and tunnel mode
+    /// without rebinding; in-flight relays and the ownership check are
+    /// untouched. Credentials and the allow-list do not admit a peer on this
+    /// listener, but rotating the password rotates the PAC token. `tunnelMode`
+    /// is optional so a caller can change only the access rules.
+    public func updateTailnetShareAccess(
+        username: String,
+        password: String,
+        allowedClients: Set<String>,
+        tunnelMode: SharePACGenerator.TunnelMode? = nil
+    ) {
+        lock.lock()
+        if var config = tailnetConfig {
+            config.username = username
+            config.password = password
+            config.allowedClients = allowedClients
+            if let tunnelMode { config.tunnelMode = tunnelMode }
+            tailnetConfig = config
+        }
+        let server = tailnetServer
+        lock.unlock()
+        server?.updateAccessPolicy(ProxyAccessPolicy(
+            username: username, password: password, allowedClients: allowedClients
+        ))
+    }
+
+    /// Closes the tailnet listener and every relay that originated from it. LAN
+    /// and loopback relays are untouched. The refused-client record is kept.
+    /// Idempotent.
+    public func stopTailnetSharing() {
+        lock.lock()
+        let server = tailnetServer
+        tailnetServer = nil
+        tailnetConfig = nil
+        lock.unlock()
+        // The server's own teardown fences admission, wakes pre-relay
+        // connections and finishes its relays — including any request accepted
+        // just before the fence.
+        server?.stop()
+    }
+
+    /// The tailnet listener's bound address, or nil when it is off.
+    public var tailnetSharingAddress: (host: String, port: Int)? {
+        lock.withLock { tailnetConfig.map { ($0.host, $0.port) } }
+    }
+
     /// Builds the PAC document from the *current* matcher, policy store and
     /// share configuration. Called by the shared listener on each fetch; a nil
     /// result means sharing stopped in the meantime.
@@ -481,16 +628,34 @@ public final class ProxyEngine: @unchecked Sendable {
     private func sharePACDocument() -> String? {
         let config = lock.withLock { shareConfig }
         guard let config else { return nil }
+        return pacDocument(proxyHost: config.host, proxyPort: config.port, mode: config.tunnelMode)
+    }
 
+    /// Builds the PAC document for the tailnet listener. The proxy host is
+    /// `pacHost`, not the bound tailnet address: the phone is told to dial the
+    /// MagicDNS name (when there is one) because that is what it can resolve.
+    private func tailnetSharePACDocument() -> String? {
+        let config = lock.withLock { tailnetConfig }
+        guard let config else { return nil }
+        return pacDocument(proxyHost: config.pacHost, proxyPort: config.port, mode: config.tunnelMode)
+    }
+
+    /// Shared PAC builder for both listeners: same rules, mode and token path,
+    /// only the host/port the document names differ.
+    private func pacDocument(
+        proxyHost: String,
+        proxyPort: Int,
+        mode: SharePACGenerator.TunnelMode
+    ) -> String {
         func isDirect(_ policy: String) -> Bool {
             policyStore.effect(of: policy) == .direct
         }
 
         let pacRules = SharePACGenerator.rules(from: matcher.expandedRules, isDirect: isDirect)
         return SharePACGenerator.pac(SharePACGenerator.Configuration(
-            proxyHost: config.host,
-            proxyPort: config.port,
-            mode: config.tunnelMode,
+            proxyHost: proxyHost,
+            proxyPort: proxyPort,
+            mode: mode,
             rules: pacRules,
             finalUsesProxy: !isDirect(matcher.defaultPolicyName)
         ))
@@ -501,9 +666,13 @@ public final class ProxyEngine: @unchecked Sendable {
         lock.withLock { refusedStorage }
     }
 
-    /// Drops one address from the refused-client record.
+    /// Drops the LAN refusal for `address`. A tailnet refusal for the same
+    /// address is kept: approving it on the LAN does nothing for its Tailscale
+    /// identity, which is what the tailnet listener refused.
     public func forgetRefusedClient(_ address: String) {
-        lock.withLock { refusedStorage.removeAll { $0.address == address } }
+        lock.withLock {
+            refusedStorage.removeAll { $0.address == address && !$0.viaTailnet }
+        }
     }
 
     /// Connections the shared listener has accepted but not yet turned into a
@@ -513,17 +682,26 @@ public final class ProxyEngine: @unchecked Sendable {
         lock.withLock { shareServer?.pendingConnectionCount ?? 0 }
     }
 
-    /// Records a refusal, bumping the attempt count for a repeat, and notifies
-    /// the observer. Capped at the most recent ``refusedCapacity`` addresses.
-    private func recordRefusal(_ address: String) {
+    /// Records a refusal, bumping the attempt count for a repeat on the same
+    /// listener, and notifies the observer. Capped at the most recent
+    /// ``refusedCapacity`` entries.
+    private func recordRefusal(_ address: String, viaTailnet: Bool) {
         let now = Date()
         lock.lock()
-        if let index = refusedStorage.firstIndex(where: { $0.address == address }) {
+        if let index = refusedStorage.firstIndex(where: {
+            $0.address == address && $0.viaTailnet == viaTailnet
+        }) {
             let attempts = refusedStorage[index].attempts + 1
             refusedStorage.remove(at: index)
-            refusedStorage.insert(RefusedClient(address: address, lastAttempt: now, attempts: attempts), at: 0)
+            refusedStorage.insert(
+                RefusedClient(address: address, lastAttempt: now, attempts: attempts, viaTailnet: viaTailnet),
+                at: 0
+            )
         } else {
-            refusedStorage.insert(RefusedClient(address: address, lastAttempt: now, attempts: 1), at: 0)
+            refusedStorage.insert(
+                RefusedClient(address: address, lastAttempt: now, attempts: 1, viaTailnet: viaTailnet),
+                at: 0
+            )
             if refusedStorage.count > Self.refusedCapacity {
                 refusedStorage.removeLast(refusedStorage.count - Self.refusedCapacity)
             }
@@ -538,12 +716,9 @@ public final class ProxyEngine: @unchecked Sendable {
     /// settings. `http-listen` / `socks5-listen` accept `host:port`; empty
     /// disables that listener.
     public func start(profile: Profile, ruleSets: [String: [ProfileRule]]? = nil) throws {
-        lock.lock()
-        if running {
-            lock.unlock()
+        if lock.withLock({ running }) {
             stop() // hot-restart with the new profile
         }
-        lock.unlock()
 
         var errors: [Error] = []
 
@@ -586,6 +761,7 @@ public final class ProxyEngine: @unchecked Sendable {
 
     public func stop() {
         stopSharing()
+        stopTailnetSharing()
         lock.lock()
         running = false
         httpPort = nil
