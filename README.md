@@ -19,16 +19,16 @@ TurtleDiver uses `stoken` for one-time codes and includes an optional local prox
 
 ## Installing
 
-Choose the **DMG** for the app. Choose the **PKG** for a managed installation or if you need the [command line](#the-command-line) and tunnel helper.
+Choose the **DMG** for the app, or the **PKG** for a managed installation or if you need the [command line](#the-command-line) and tunnel helper.
 
-GitHub releases use an Apple Development certificate to sign the app and tools. Apple has not notarized these downloads, so macOS may block them on first launch. The PKG installer itself is unsigned by default.
+GitHub releases built with `./publish.sh --local` sign the app, CLI, tunnel helper, and DMG with an Apple Development certificate. The PKG container itself is unsigned by default. Neither the DMG nor the PKG is notarized, so macOS may block them on first launch.
 
 ### Check the download
 
 Download the installer and the `.sha256` file from the same release. In Terminal, open the download folder and run this example with your installer's filename:
 
 ```bash
-shasum -a 256 TurtleDiver-2.2.0.dmg
+shasum -a 256 TurtleDiver-2.3.0.dmg
 ```
 
 Compare the result with the line for that filename in the `.sha256` file. If the hashes differ, stop. A match checks the file against the release, not the publisher's identity.
@@ -89,6 +89,7 @@ The app looks on `$PATH`, then in `/opt/homebrew/bin`, `/usr/local/bin`, `/opt/l
 | [Remote Access](#remote-access) | Advertises split-tunnel addresses through a second Tailscale node. Off by default. |
 | Updates | Optional launch check, download after a click, and five verification checks. |
 | Setup and CLI | Shows tools and installs missing ones. The `.pkg` adds `turtlediver` for shell use. |
+| [Agent Integration](#agents-and-app-mediated-commands) | Local CLI and MCP agents request VPN and Remote Access operations through the running app. Off by default. |
 
 ## Using TurtleDiver
 
@@ -266,7 +267,15 @@ turtlediver disconnect               # idempotent: nothing to do is still succes
 
 Every read command takes `--json`, which prints one JSON document on stdout with progress on stderr. Exit codes are part of the interface: `3` for "not configured" and `6` for "needs approval and there is no terminal". `disconnect` reports `"changed": false` with exit `0` when there was nothing to end.
 
-`connect` stays in the foreground. It holds the tunnel helper's standard input open, and closing that pipe ends the tunnel. It does not store an administrator password. It uses `sudo`'s own prompt. With no terminal it exits `6` unless the agent is exempt from authentication. A scripted caller can hand it a password for one run with `--sudo-password keychain|stdin`, not as a command-line argument. Where `pam_tid` answers first, the password travels through `sudo -A` and `/usr/local/bin/turtlediver-askpass`, the same binary under a second name. [`docs/CLI.md`](docs/CLI.md) has the full contract.
+`connect` stays in the foreground. It holds the tunnel helper's standard input open, and closing that pipe ends the tunnel. It does not store an administrator password. It uses `sudo`'s own prompt. With no terminal it exits `6` unless the agent is exempt from authentication. A scripted caller can hand it a password for one run with `--sudo-password keychain|stdin`, not as a command-line argument. Where `pam_tid` answers first, the password travels through `sudo -A` and `/usr/local/bin/turtlediver-askpass`, the same binary under a second name.
+
+#### Agents and app-mediated commands
+
+`turtlediver` has standalone commands that work with the app closed: read-only commands inspect app files, while `connect` and `disconnect` drive the tunnel helper. App-mediated commands (`vpn connect|disconnect|status`, `remote enable|disable|status`, `diagnostics run`, and `mcp`) ask the running app instead and never fall back to standalone commands; they never run `sudo` or read passwords. One-shot app-mediated commands return outcomes such as `accepted`, `denied`, or `timeout` (`accepted` means invoked, not finished; no retry or polling). `mcp` instead serves seven tools plus `automation_pair` over local stdio with no `--json` and no network port. See [`docs/CLI.md`](docs/CLI.md#set-up-an-agent) for client setup.
+
+**Settings ▸ Application ▸ Automation** starts **Disabled**. **Ask every time** needs one-shot approval (default **Cancel**, 30-second timeout) and has two session-only switches, off by default, for read-only requests and connection controls. **Trusted agent** pairs one live `turtlediver mcp` session for selected VPN operations only (`Read VPN status`, `Connect VPN`, `Disconnect VPN`), excluding one-off CLI, Remote Access, and diagnostics. Open pairing for 2 minutes, match the exact `automation_pair` UUID against the pending fingerprint, then choose scopes and duration: 8 hours, 24 hours, 7 days, 30 days (default), 3 calendar months, or 6 calendar months (maximum). Trust never auto-renews and ends on expiry, revocation, mode change, app or MCP restart, stdin close, socket loss, or monitored VPN settings changes.
+
+**Safety.** Same-user, same-team Apple-anchored signatures and a `0600` socket apply, but any process running as you can launch the signed CLI. Clients sharing one MCP process share its grants, so use a dedicated private session and prefer **Ask every time** if you cannot isolate it. No credentials or logs are shared; diagnostics are sanitized snapshots. System, Keychain, and elevation prompts are never bypassed.
 
 ## How it is built
 
@@ -293,7 +302,13 @@ At teardown the app looks in three places, in order: `run/openconnect.pid`, the 
 
 ## Upgrading from an earlier version
 
-**What's new in 2.2.0 (build 19).** The upgrade from 2.1.7 keeps your preferences, Keychain items, and profiles. Remote Access is off by default.
+**What's new in 2.3.0 (build 20).** Automation starts **Disabled**.
+
+- **Agent Integration.** **Settings ▸ Application ▸ Automation** adds **Disabled**, **Ask every time**, and **Trusted agent** access; see [Agents and app-mediated commands](#agents-and-app-mediated-commands).
+- **App-mediated CLI and MCP.** `vpn`, `remote`, `diagnostics run`, and the stdio `mcp` server ask the running app and never fall back to standalone commands; see [`docs/CLI.md`](docs/CLI.md).
+- **Session-only pairing.** Trusted agent grants selected VPN operations to one MCP session for 8 hours to 6 calendar months, ends on expiry or restart, and shares its grants with every client on that process.
+
+**From 2.2.0 (build 19).** The upgrade from 2.1.7 keeps your preferences, Keychain items, and profiles. Remote Access is off by default.
 
 - **Settings is the only window.** The sidebar has a **TurtleDiver** group (**Overview**, **Traffic**, **Routes**, **Profiles**, **Devices**, **History**, **Logs**), **Connection ▸ VPN**, and the **Application** panes. The old **Dashboard** pane is now **Traffic**. **Policies**, **Rules**, **Routing**, and **Rule Sets** are under **Routes**.
 - **The menu bar item opens a five-pane popover** (**Connection**, **Traffic**, **Routing**, **Devices**, **Logs**). **View** (⌘1 to ⌘7) opens a Settings pane.
@@ -347,7 +362,7 @@ Or from a terminal:
 ./publish.sh                    # Optional Developer ID signing and Apple notarization
 ```
 
-`./publish.sh --local` uses automatic development signing. It signs the DMG with the app's identity and leaves the `.pkg` unsigned unless you pass `--installer-identity`. The CLI and tunnel agent payload are signed. It writes a `.sha256` file and does not notarize anything.
+`./publish.sh --local` uses automatic Apple Development signing for the app, CLI, tunnel helper, and DMG. The `.pkg` container itself is unsigned by default unless you pass `--installer-identity`. Neither the DMG nor the PKG is notarized. It writes a `.sha256` file. The DMG carries the app only; the PKG carries the app, CLI, and tunnel helper.
 
 The optional [Developer ID workflow](docs/DISTRIBUTION.md) uses `./publish.sh` without `--local`. It requires a Developer ID Application certificate, a Developer ID Installer certificate for the PKG, and a `notarytool` profile. The script submits the app and installers to Apple for notarization and staples the tickets.
 

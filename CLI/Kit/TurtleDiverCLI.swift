@@ -32,7 +32,12 @@ public enum TurtleDiverCLI {
         }
     }
 
-    static func dispatch(_ parsed: ParsedCommandLine, output: Output) throws -> CLIExitCode {
+    static func dispatch(
+        _ parsed: ParsedCommandLine,
+        output: Output,
+        send: @escaping (AppOperation) -> AppReply = AppControlClient.send,
+        serve: ((AppOperation) -> AppReply) -> CLIExitCode = { MCPStdioServer.run(ask: $0) }
+    ) throws -> CLIExitCode {
         if parsed.switches.contains("version") { return version(output) }
         guard let command = parsed.command else {
             output.note(usageText)
@@ -49,6 +54,10 @@ public enum TurtleDiverCLI {
         case "status": return try status(parsed, output: output)
         case "connect": return try connect(parsed, output: output)
         case "disconnect": return try disconnect(parsed, output: output)
+        case "vpn": return try ControlCommands.vpn(parsed, output: output, send: send)
+        case "remote": return try ControlCommands.remote(parsed, output: output, send: send)
+        case "diagnostics": return try ControlCommands.diagnostics(parsed, output: output, send: send)
+        case "mcp": return try ControlCommands.mcp(parsed, send: send, serve: serve)
         case "rules": return try rules(parsed, output: output)
         case "profile": return try profile(parsed, output: output)
         default:
@@ -454,6 +463,10 @@ public enum TurtleDiverCLI {
       turtlediver status [--json]
       turtlediver connect [--timeout SECONDS] [--sudo-password SOURCE] [--json]
       turtlediver disconnect [--sudo-password SOURCE] [--json]
+      turtlediver vpn connect|disconnect|status [--json]
+      turtlediver remote enable|disable|status [--json]
+      turtlediver diagnostics run [--json]
+      turtlediver mcp
       turtlediver rules explain <host|ip> [--profile NAME] [--port N] [--json]
       turtlediver profile list [--json]
       turtlediver profile validate [name] [--json]
@@ -502,6 +515,50 @@ public enum TurtleDiverCLI {
       none of these and never relaxes sudo on its own; docs/CLI.md has the full
       note, including the Keychain prompts an unattended connect also has to get
       past.
+
+    Control commands (vpn, remote, diagnostics)
+      vpn, remote and diagnostics ask the running app to act. They are not
+      standalone drivers and never fall back to one. The CLI's control commands,
+      and MCP tool calls before a session pairs, are one-shot attended requests:
+      every call goes over the app's local control channel and needs a signed caller,
+      a session grant, and the user's approval in the app. The app
+      prompts for all seven operations — vpn connect/disconnect/status, remote
+      enable/disable/status and diagnostics run — including status and
+      diagnostics, and even when the answer is unchanged.
+
+      accepted means the app took an asynchronous request; do not poll
+      automatically, because a one-shot status call prompts the user again.
+      Report the outcome and let the user ask for status. denied and untrusted
+      mean there is no grant: approve this tool in the app. unavailable means
+      the app or its control channel is not there.
+
+      The reply is a sanitized snapshot only — vpn, remote and enabled state, no
+      secrets and no caller text. Exit codes: 0 status/accepted/unchanged,
+      1 busy/failed/invalid, 3 unavailable, 6 denied/untrusted, 9 timed out,
+      2 usage.
+
+      `turtlediver mcp` serves those seven operations, plus automation_pair, as
+      an MCP JSON-RPC 2.0 server on standard input and output: one JSON object
+      per line, the command itself takes no arguments or options, notifications
+      have no effect, and every tools/call needs the same signed-caller,
+      session-grant and approval rule. The client initializes, then sends
+      `notifications/initialized`, before any tool call is dispatched. It is not
+      a standalone tunnel.
+
+      automation_pair is MCP-only — there is no CLI command for it. It opens an
+      authenticated retained channel for this MCP session and returns a public
+      comparison fingerprint, never a credential. Open TurtleDiver's LOCAL
+      Settings on this Mac yourself — no alert opens automatically. Compare that
+      fingerprint and select only the subset of vpn_status, vpn_connect and
+      vpn_disconnect you need; do not send it anywhere or use it to authorize
+      another client. Before the first pair attempt, calls use the one-shot
+      attended path above. After that attempt the session never falls back to
+      one-shot requests: a paired session can use only the selected VPN scopes,
+      never remote access or diagnostics, and a refusal or lost channel fails
+      closed until a fresh explicit automation_pair. A repeated pair while the
+      connection is alive returns busy; after a disconnection a fresh explicit
+      pair is allowed. A pending grant is never replaced silently. The client is
+      created once per MCP session and closed when the session ends.
 
     connect runs in the foreground: the tunnel lives as long as the command does,
     and Ctrl-C ends it. `disconnect` is for a tunnel whose driver is already gone.

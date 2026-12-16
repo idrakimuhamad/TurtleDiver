@@ -2,53 +2,41 @@
 
 The command line, for a person at a terminal and for an agent that has one.
 
-The app is the product. This is the same engine with a different front door:
-install it with the app, ask it questions, and start or end a tunnel from a
-shell. It is aimed at the two callers that cannot click: a person who lives in
-a terminal, and an agent that needs to know whether the tunnel is up and which
-policy a host resolves to.
+The app is the product. `turtlediver` is the same signed install with a
+different front door. It has two kinds of command, and they do not fall back to
+each other:
 
-## Why a separate binary
+- **Standalone commands** read the app's files and drive the tunnel agent
+directly. They work with the app closed. `status`, `connect`, `disconnect`,
+`rules explain`, `profile list`, `profile validate`, and `version` are these.
+- **App-mediated commands** ask the running app to act. They exist for the
+operations the app owns: VPN connect, disconnect, and status, Remote Access
+enable, disable, and status, and a sanitized diagnostics snapshot. `vpn`,
+`remote`, `diagnostics run`, and `mcp` are these.
 
-Idea 14 in `IDEAS.md` asks for a helper that can start a tunnel from the
-command line. The first question is whether it is a *client* of the running app
-(a local control socket) or a *standalone* driver of the same engine.
-
-It is standalone. The reasons are in the order they decided it:
-
-1. **It has to work with the app closed.** An agent that asks "is the VPN up?"
-   should get an answer, not "the app is not running". A control socket that is
-   only open while the app runs cannot answer the question that made the idea
-   worth building.
-2. **The tunnel already outlives its starter.** `openconnect` is run as root by
-   `turtlediver-agent`, and the agent's life is tied to its standard input —
-   when whoever started it goes away, end of input ends the tunnel. That is the
-   property the CLI leans on, not one it has to invent. See
-   `TunnelAgentProtocol.swift`.
-3. **The app's connect code is not reachable from a second binary.**
-   `VPNManager` and `SettingsManager` are `internal` and import `Cocoa`; a CLI
-   module cannot see them. Making them public to reuse them would put the app's
-   UI lifecycle in the CLI's dependency graph.
-
-The cost is honest and it is the reason this document exists: the CLI builds the
-`openconnect` command line itself, and the two builders can drift. That drift is
-the thing to watch in review. `CLI/Kit/OpenConnectInvocation.swift` is the one
-place the argv is built, and `Tests/TurtleDiverCLITests` pins it.
+A `vpn status` never becomes `status`. A `vpn connect` never becomes a
+standalone `connect`. That separation is the contract.
 
 ## What it does today
 
-| Command | What it answers |
-| --- | --- |
-| `status` | Is a tunnel up, whose pid, and from which record. |
-| `connect` | Start one, and stay in the foreground while it lasts. |
-| `disconnect` | End one, idempotently. |
-| `rules explain <host>` | Which rule matches, and which policy it resolves to. |
-| `profile list` / `profile validate [name]` | What profiles exist, and whether one parses and resolves. |
-| `version` | Version and build of the CLI. |
+| Command | Kind | What it answers |
+| --- | --- | --- |
+| `status` | Standalone | Is a tunnel up, whose pid, and from which record. Works with the app closed. |
+| `connect` | Standalone | Start one, and stay in the foreground while it lasts. |
+| `disconnect` | Standalone | End one, idempotently. |
+| `vpn connect` / `vpn disconnect` / `vpn status` | App-mediated | Ask the running app to change or report the VPN. |
+| `remote enable` / `remote disable` / `remote status` | App-mediated | Ask the running app to change or report Remote Access. |
+| `diagnostics run` | App-mediated | Ask the app for a sanitized snapshot of VPN status and Remote Access status. |
+| `mcp` | App-mediated | Serve seven app operation tools plus `automation_pair` as an MCP server on standard input and output. |
+| `rules explain <host>` | Standalone | Which rule matches, and which policy it resolves to. |
+| `profile list` / `profile validate [name]` | Standalone | What profiles exist, and whether one parses and resolves. |
+| `version` | Standalone | Version of the CLI, and the app's version when installed. |
 
 Everything machine-readable takes `--json`, on one line, with a stable shape.
 Progress and human notes go to stderr in that mode so `--json` output stays
-parseable.
+parseable. `mcp` is the exception: standard input and output are the protocol
+stream, so `--json` and the other output switches are usage errors. `--quiet`
+suppresses human lines.
 
 ### Exit codes
 
@@ -68,12 +56,348 @@ mean something else.
 | 8 | The tunnel did not stop. |
 | 9 | Timed out. |
 
+App-mediated commands reuse these numbers where the meaning fits:
+
+| Code | Outcomes |
+| --- | --- |
+| 0 | `status`, `accepted`, `unchanged` |
+| 1 | `busy`, `failed`, `invalid` |
+| 2 | Usage error, including `--json` or another output switch on `mcp` |
+| 3 | `unavailable` |
+| 6 | `denied`, `untrusted` |
+| 9 | `timeout` |
+
+Codes 4, 5, 7, and 8 are not used by app-mediated commands.
+
 `disconnect` is idempotent by design: ending a tunnel that is not there exits 0
 and reports `"changed": false`. A caller cannot know whether a tunnel existed
 before it ran, and a non-zero code for "already done" would make every caller
-write the same "or maybe it was never up" branch.
+write the same "or maybe it was never up" branch. `vpn disconnect` has the same
+property through a different path: when the app reports the VPN is already
+disconnected, the outcome is `unchanged` and the exit code is 0.
+
+## Why the standalone commands stay standalone
+
+`status`, `connect`, and `disconnect` must work with the app closed, and the
+tunnel agent's life is tied to the starter's standard input. The app's managers
+are not reachable from a second binary, so the app-mediated path sends an
+operation name instead. The cost is that the standalone CLI builds its own
+`openconnect` argv; `CLI/Kit/OpenConnectInvocation.swift` is the one place it is
+built, and `Tests/TurtleDiverCLITests` pins it.
+
+## App-mediated control
+
+`turtlediver vpn …`, `remote …`, and `diagnostics run` send one operation to the
+running app and print its answer. They are not drivers and never fall back to
+one.
+
+### Commands
+
+| Command | Operation | Changes state |
+| --- | --- | --- |
+| `vpn connect` | `vpn_connect` | Yes |
+| `vpn disconnect` | `vpn_disconnect` | Yes |
+| `vpn status` | `vpn_status` | No |
+| `remote enable` | `remote_enable` | Yes |
+| `remote disable` | `remote_disable` | Yes |
+| `remote status` | `remote_status` | No |
+| `diagnostics run` | `diagnostics_run` | No |
+
+Each command takes exactly one subcommand. It accepts no value options and no
+extra positionals; `--json` and `--quiet` are the only output switches.
+
+### Outcomes
+
+| Outcome | Meaning | Exit |
+| --- | --- | --- |
+| `status` | A read-only answer is in `vpn`, `remote`, or `enabled`. | 0 |
+| `accepted` | The app invoked the operation. No snapshot fields. | 0 |
+| `unchanged` | The requested state was already present. No snapshot fields. | 0 |
+| `denied` | The switch is off, the user chose Cancel, or the grant was revoked before work started. | 6 |
+| `unavailable` | No running app or socket, the app is quitting or modal, the state cannot be acted on, or a refusal the CLI cannot classify. | 3 |
+| `untrusted` | Local verification failed: the CLI could not verify itself or the app. A server-side refusal is not distinguishable and may appear as `unavailable`. | 6 |
+| `timeout` | No reply inside the budget. | 9 |
+| `busy` | Another request or operation owns the app, or the VPN is connecting or disconnecting. | 1 |
+| `failed` | The app tried and did not reach the requested state. | 1 |
+| `invalid` | The request was not a known operation. | 1 |
+
+Only `status` carries snapshot fields. `vpn status` sets `vpn`; `remote status`
+sets `remote` and `enabled`; `diagnostics run` sets all three. A field that does
+not apply is `null`, not absent. A changing operation (`accepted`, `unchanged`,
+`busy`, `failed`) leaves all three `null`.
+
+`accepted` means invoked, not finished. The CLI sends one request and does not
+retry or poll. A caller may make one optional status check after approval; that
+check is a new request and prompts again. `timeout` is uncertain: the app may
+have acted or never seen the request. Do not retry automatically.
+
+`diagnostics run` is local and sanitized: VPN state, Remote Access state, and the
+enabled flag from state the app already holds. It does not tail logs, run a
+command, probe the network, or include a host, account, path, credential, or
+caller text.
+
+### JSON shape
+
+`--json` prints one object. The fields are always present; one that does not
+apply is `null`.
+
+```console
+$ turtlediver vpn status --json
+{"enabled":null,"exitCode":0,"ok":true,"outcome":"status","remote":null,"vpn":"connected"}
+```
+
+A successful change has no snapshot fields:
+
+```console
+$ turtlediver vpn connect --json
+{"enabled":null,"exitCode":0,"ok":true,"outcome":"accepted","remote":null,"vpn":null}
+```
+
+A failure adds `error` and `code`:
+
+```console
+$ turtlediver vpn status --json
+{"code":"approval required","enabled":null,"error":"the app did not approve this request","exitCode":6,"ok":false,"outcome":"denied","remote":null,"vpn":null}
+```
+
+`error` is a fixed sentence from the CLI, never text from the app. `code` is the
+exit-code meaning, such as `approval required` or `timed out`. `exitCode` repeats
+the process status. Without `--json`, the same answer is
+printed as one line per field: the operation and outcome first, then `vpn`,
+`remote`, or `enabled` when there is one, then the failure sentence.
+
+### Modes, consent, and trust
+
+**Settings ▸ Application ▸ Automation** has three modes. **Disabled** is the
+default and allows nothing. **Ask every time** is the existing one-shot flow.
+**Trusted agent** is a time-limited pairing for one live MCP session.
+
+In **Ask every time**, two independent, session-only switches control that flow:
+
+- **Allow read-only requests**: `vpn status`, `remote status`, `diagnostics run`.
+- **Allow connection controls**: `vpn connect`, `vpn disconnect`, `remote enable`,
+  `remote disable`.
+
+The control switch does not enable reads. Both start off, reset when the mode
+changes, and reset when the app quits. Nothing is stored in preferences.
+
+The app listens on `~/Library/Application Support/TurtleDiver/app-control.sock`
+(mode `0600`) in every mode. In **Disabled**, every request is `denied`. In
+**Trusted agent**, only a paired MCP session can act; CLI and unpaired requests
+are `denied`.
+
+In **Ask every time**, every app request, including a read, a no-op, and a known
+MCP tool call, needs the existing one-shot confirmation. The alert defaults to
+**Cancel** and closes after 30 seconds. An unanswered alert can return `denied`,
+`timeout`, or `unavailable`; do not treat it as a guaranteed denial. `remote
+enable` also shows the existing Remote Access warning; the app's own checks
+still apply.
+
+The app and the CLI must run as the same effective user and carry Apple-anchored
+signatures from the same team. The app accepts only the CLI signed as
+`turtlediver`; the CLI accepts only the app signed as `com.xvii.kurakura.vpn`.
+A missing or invalid signature is a refusal; there is no pid or path fallback.
+The CLI cannot identify a server-side refusal precisely: it may appear as
+`unavailable`, while `untrusted` means local verification failed.
+
+**Same-user launcher risk:** any process running as you can execute the signed
+CLI and connect to the socket. The signature proves which program called, not who
+launched it. In Ask every time, approve only requests you expected; choose
+**Cancel** for anything else. In Trusted agent, pair only the session you
+intended.
+
+App-mediated commands never run `sudo` or read a password. For automation, use
+`vpn` and `remote`, not standalone `connect` and `disconnect`: the app owns
+elevation and credentials.
+
+### Trusted agent mode
+
+Trusted agent gives one running, signed `turtlediver mcp` process (the bare
+command; stdio) one retained, mutually authenticated socket. The pairing belongs
+to that process and its stdin. It is not a CLI permission, and it does not cover
+Remote Access or diagnostics.
+
+1. In **Settings ▸ Application ▸ Automation**, choose **Trusted agent**, then
+   click **Open pairing for 2 minutes**.
+2. In that MCP session, call the zero-argument `automation_pair` tool. It returns
+   the public fingerprint UUID and the three possible scopes.
+3. Compare the returned UUID exactly, character for character, with **Pending
+   fingerprint** in the app. Never approve from a chat message, another tool, or
+   a copied value.
+4. Tick **I compared the exact UUID with the output from my intended session.**
+   Choose **Read VPN status**, **Connect VPN**, and **Disconnect VPN**
+   individually. No operation is selected by default. Choose how long to trust
+   this session: **8 hours**, **24 hours**, **7 days**, **30 days** (default),
+   **3 calendar months**, or **6 calendar months** (maximum).
+5. Click **Approve this fingerprint…**, then confirm in the Mac alert. Approve
+   before the 2-minute window closes. Only a call made while the window is open
+   can be approved; a call outside it grants nothing.
+
+The fingerprint is a public comparison value, not a bearer token. It is never
+accepted as a tool argument. Your MCP host receives it and may record or forward
+it. Compare the raw tool result, not an agent's retelling. If the host cannot
+show that result or isolate the intended session, use Ask every time instead.
+
+Only the selected VPN operations skip the per-request automation confirmation.
+`vpn_status`, `vpn_connect`, and `vpn_disconnect` are the only pairable
+operations. `remote_*`, `diagnostics_run`, and every CLI one-shot are not
+covered; in Trusted agent they are refused. System and app prompts, Keychain
+prompts, elevation, credentials, and first-time approvals are never bypassed.
+`accepted` still means invoked, not complete.
+
+The timer starts at approval and includes sleep. Days are 24-hour periods. For
+months, TurtleDiver calculates the interval once from the local date and time.
+If the target month lacks that day, it uses the last day of that month.
+Activity never renews trust.
+Automation shows the duration and estimated expiry. Changing the system clock
+does not change the time remaining.
+
+Pair again after expiry, an app or MCP restart, or socket loss. Trust also ends
+on revocation, a mode change, or a change to monitored VPN settings. These are
+the host, account ID, tunnel mode, slice URLs, askpass requirement, and stoken
+paths and bookmarks. Choose **Revoke
+trust** in Automation to end access immediately. Ending trust does not
+disconnect an existing VPN. There is no auto-reconnect, no silent one-shot
+fallback, and no automatic re-pair; reopen the window and call `automation_pair`
+again.
+
+The app admits one retained session. Another pairing or request while it is
+active gets `busy`; a CLI or unpaired request in Trusted agent gets `denied` (or
+`busy` if the retained session owns the server). Trust follows the live MCP
+process and its stdin, not an agent name or chat. Every client sharing that
+process can use the granted scopes. Use one dedicated MCP server/session for
+trusted automation and do not share its stdin. A client restart is a new session
+only if it also replaces the MCP process. A host that keeps the same process
+alive across chats keeps its authority too.
+
+## MCP server
+
+`turtlediver mcp` serves seven operation tools plus `automation_pair` over local
+stdio: one JSON-RPC 2.0 object per line, protocol `2025-06-18`. One process is
+one session. It is a mode of the installed CLI, not a separate server or
+install, and it binds no network port.
+
+The client must complete `initialize`, then `notifications/initialized`, before
+`tools/list` or `tools/call`; otherwise it gets `server not initialized`. Tools
+take no arguments. The app applies the same signature, euid, mode, and scope
+checks to every call.
+
+Before the first `automation_pair`, the seven operation tools are one-shot
+attended requests. They work only in **Ask every time**; in **Disabled** or
+**Trusted agent** they are denied, so in Trusted agent call `automation_pair`
+first.
+
+| Tool | Kind | What it asks for |
+| --- | --- | --- |
+| `vpn_connect` | Control | Connect the VPN. |
+| `vpn_disconnect` | Control | Disconnect the VPN. |
+| `vpn_status` | Read | The VPN state. |
+| `remote_enable` | Control | Enable Remote Access. |
+| `remote_disable` | Control | Disable Remote Access. |
+| `remote_status` | Read | The Remote Access state and the enabled flag. |
+| `diagnostics_run` | Read | A sanitized VPN and Remote Access snapshot. |
+| `automation_pair` | Pairing | Open the retained channel and return the public fingerprint. |
+
+`automation_pair` takes no arguments. A pending result is a normal tool result
+(`isError: false`) whose `structuredContent` has `ok`, `outcome` set to
+`pending`, `fingerprint` (UUID string), and `availableScopes` (the three possible names).
+It never accepts a fingerprint. The returned scopes are the possible set, not a
+grant: the app may authorize only the subset the person checked. A refusal
+returns `isError: true` with `outcome`. A second pairing call on a live channel
+does not extend or replace its grant.
+
+Once a pending pairing exists, only `vpn_status`, `vpn_connect`, and
+`vpn_disconnect` use the retained channel. `remote_*` and `diagnostics_run`
+return `unavailable`; they need a new attended session in Ask every time. On a
+paired session they are closed failures: `content`, `structuredContent` with
+`ok: false` and `outcome` set to `unavailable`, and `isError: true`. A denial
+while approval is pending or an operation is outside scope does not revoke an
+otherwise healthy connection. A lost connection requires explicit pairing
+again. Neither case falls back to a one-shot request.
+
+An operation result has `content`, `structuredContent` (`ok`, `outcome`, `vpn`,
+`remote`, `enabled`; null where not applicable), and `isError` (false only for
+`status`, `accepted`, `unchanged`). `structuredContent` has no CLI exit fields.
+`accepted` means invoked, not finished. Do not poll automatically; one approved
+status check is optional.
+
+A malformed line, unknown method, or invalid params is a JSON-RPC error. An
+unknown tool returns `content` and `isError: true`, with no `structuredContent`.
+Notifications never call the app. A line over 1 MiB is rejected; the server ends
+at standard input EOF.
+
+For an isolated signing check, see the runner recipe in
+[`Tests/AutomationSmoke/main.swift`](../Tests/AutomationSmoke/main.swift).
+It uses temporary test identifiers and a synthetic status reply, not the live
+app. It checks mutual signing and wrong-identifier rejection in both directions,
+not Settings approval or the end-to-end pairing flow.
+
+## Set up an agent
+
+Install the matching PKG and keep TurtleDiver running. The PKG installs the
+signed CLI at `/usr/local/bin/turtlediver`. The DMG alone does not.
+
+In **Settings ▸ Application ▸ Automation**, expand **Connect a local MCP client**.
+Choose a client and click **Copy snippet**. TurtleDiver only copies text. You
+decide whether to run the command or merge the settings below. The client starts
+the server over stdio. Do not add passwords, tokens, or fingerprints.
+
+Use a dedicated private project directory and session. Project scope limits
+where the client loads the server. It does not isolate chats or agents that
+share one MCP process. They all share its approved operations.
+
+### OpenCode V2
+
+Run this in the dedicated project directory. Omit `--global` to keep the
+[local server](https://opencode.ai/docs/mcp-servers#local) in this project.
+
+```sh
+opencode mcp add turtlediver -- /usr/local/bin/turtlediver mcp
+```
+
+Check registration with `opencode mcp list`. A connection does not grant access.
+
+### Claude Code
+
+Run this in the dedicated project directory. [Local scope](https://code.claude.com/docs/en/mcp#local-scope)
+keeps the registration private to you in this project.
+
+```sh
+claude mcp add --scope local --transport stdio turtlediver -- /usr/local/bin/turtlediver mcp
+```
+
+### Codex
+
+Merge this [stdio configuration](https://developers.openai.com/codex/mcp/#connect-codex-to-an-mcp-server)
+into `.codex/config.toml` in a trusted project, not your home directory.
+Update an existing `turtlediver` table rather than adding a duplicate.
+
+```toml
+[mcp_servers.turtlediver]
+command = "/usr/local/bin/turtlediver"
+args = ["mcp"]
+```
+
+### Check access with VPN status
+
+Automation starts **Disabled**. If you cannot isolate the process or inspect raw
+tool results, choose **Ask every time**. Enable **Allow read-only requests**,
+call `vpn_status` once, and approve only the expected prompt. You can also check
+this mode with `/usr/local/bin/turtlediver vpn status --json`.
+
+For [Trusted agent](#trusted-agent-mode), open the two-minute pairing window.
+Call `automation_pair` in the intended session. Compare the exact UUID in the
+raw tool result with the pending fingerprint on your Mac. Cancel on a mismatch.
+Start with **Read VPN status** only and the shortest duration. After approval,
+call `vpn_status` once. No automation prompt should appear. Pair again after
+expiry, revocation, socket loss, or an app or MCP process restart. To switch
+back to Ask after a pairing attempt, start a fresh MCP process.
 
 ## `connect` is foreground, and that is the design
+
+`connect` here is the standalone command. The app-mediated `vpn connect` is
+different: it returns `accepted` and the app owns the work. The rest of this
+section is about standalone `connect`.
 
 `connect` blocks. Ctrl-C ends the tunnel. It does not background itself, and it
 does not write a daemon.
@@ -98,6 +422,9 @@ process — and for a caller that wants to be sure nothing is up. It signals
 
 ### Elevation
 
+This section applies to standalone `connect` and `disconnect`. The app-mediated
+commands never take this path; see Modes, consent, and trust above.
+
 The agent runs `openconnect` as root, so `sudo` must have a warm timestamp by
 the time the agent is launched. By default the CLI gets one the way it always
 has, without ever storing an administrator password or requiring one:
@@ -107,23 +434,23 @@ has, without ever storing an administrator password or requiring one:
   and Touch ID works. Every later `sudo` is a direct child of the CLI, so the
   timestamp belongs to the CLI's process and the `sudo -n` that follows finds
   it warm.
-* Without a terminal (an agent, a pipe, a daemon), `connect` runs `sudo -n -v`
+* Without a terminal (a script, a pipe, a daemon), `connect` runs `sudo -n -v`
   and, if that fails, exits 6. It never guesses a password and it never raises a
   dialog nothing can answer. The caller's remedy is to warm `sudo` itself.
 
-That default is right for a person and wrong for an agent. An agent has no
-terminal to prompt on, and it cannot warm `sudo` in a shell of its own either:
-sudo keys its timestamp to the *parent process* when there is no terminal
-(`docs/ELEVATION.md` §1a), so a warm timestamp in another shell does not
-transfer. Such a caller is left with no way in — but it is exactly the caller
-that may already hold the password.
+That default is right for a person and wrong for an unattended caller. An
+unattended caller has no terminal to prompt on, and it cannot warm `sudo` in a
+shell of its own either: sudo keys its timestamp to the *parent process* when
+there is no terminal (`docs/ELEVATION.md` §1a), so a warm timestamp in another
+shell does not transfer. Such a caller is left with no way in — but it is
+exactly the caller that may already hold the password.
 
 `--sudo-password SOURCE` on `connect` and `disconnect` is that door, and the
 only one:
 
 | Source | What it is | Who it is for |
 | --- | --- | --- |
-| `keychain` | the administrator password the app already stores under its own service | an agent that should not handle the password at all — it never enters the agent's context |
+| `keychain` | the administrator password the app already stores under its own service | an unattended script that should not handle the password at all — it never enters the script's context |
 | `stdin` | one line on the CLI's **own** standard input | a script, or a person with the password in a variable |
 
 With no `--sudo-password` nothing changes: not one of the rules below applies,
@@ -203,6 +530,10 @@ silent fallback to a prompt.
 
 #### Unattended connects
 
+This is the standalone path. Do not use it to give an agent connection control;
+use `vpn connect` for that. The routes below exist for a person or a script that
+must start a standalone tunnel with nobody at the machine.
+
 A connect with nobody at the machine has to get past two doors, and only one of
 them is the password:
 
@@ -222,14 +553,14 @@ which is this same binary installed a second time under a second name:
 /usr/local/bin/turtlediver-askpass  the same binary, as sudo -A runs it
 ```
 
-`publish.sh` installs both names (one binary, two links), and at the launch the
-CLI sets `SUDO_ASKPASS=/usr/local/bin/turtlediver-askpass` in that child's
-environment and runs `sudo -A -v`. `sudo` starts the helper **as this user** and
-reads the password from the helper's standard output. The helper itself is
-recognised by the name it was invoked under — `argv[0]`, which the kernel keeps
-even when the path is a link — and by nothing else: not an argument, not an
-environment variable. Which program is handed the administrator password is not
-a choice a caller gets to make, and no environment variable can redirect it.
+`publish.sh` installs the CLI and a symlink beside it. At launch, the CLI sets
+`SUDO_ASKPASS=/usr/local/bin/turtlediver-askpass` in that child's environment
+and runs `sudo -A -v`. `sudo` starts the helper **as this user** and reads the
+password from the helper's standard output. The helper itself is recognised by
+the name it was invoked under — `argv[0]`, which the kernel keeps even when the
+path is a link — and by nothing else: not an argument, not an environment
+variable. Which program is handed the administrator password is not a choice a
+caller gets to make, and no environment variable can redirect it.
 
 The helper takes no arguments, ignores any it is given (`sudo` passes its prompt
 as one), and does exactly one thing: print the stored administrator password on
@@ -381,10 +712,17 @@ from its own standard input (`isatty` is the only thing it ever asks of it):
 read -rs pw; printf '%s\n' "$pw" | turtlediver connect --sudo-password stdin
 ```
 
-For an agent, prefer `keychain`: the password stays where macOS already guards
-it, behind the app's own item, and never passes through the agent's hands.
+For an unattended standalone `connect`, prefer `keychain`: the password stays
+where macOS already guards it, behind the app's own item, and never passes
+through a script's hands. An agent that needs connection control should use
+`vpn connect` instead: the app owns the credentials and the elevation, and the
+request carries neither.
 
 ## The VPN credentials, from the Keychain
+
+This section applies to standalone `connect`. App-mediated `vpn connect` never
+reads these items. The app does, under its own Keychain access, and the request
+carries no credential.
 
 The VPN account password and passcode *are* read from the Keychain, under the
 app's own service, and the first read may prompt:
@@ -426,12 +764,13 @@ Signature=adhoc
 ```
 
 The binary `publish.sh` installs is signed with a stable identifier and the app's
-team, so there one **Always Allow** covers every later run — which is also what
-makes the tool usable from an agent, which has nobody to click it.
+team, so there one **Always Allow** covers every later run. That matters for a
+standalone `connect` with nobody at the machine. For connection control, use
+`vpn connect` instead.
 
 ## What it reads, and what it will not write
 
-The CLI reads, and does not write:
+The standalone commands read, and do not write:
 
 * `~/Library/Application Support/TurtleDiver/Profiles/*.conf` — profiles.
 * `~/Library/Application Support/TurtleDiver/RuleSets/` — cached rule sets.
@@ -446,17 +785,18 @@ reads the directory itself.
 
 Settings are not written. `turtlediver connect` uses the host and account the app
 already has; it does not have its own configuration and does not edit the app's.
-A second configuration format is the thing that makes two front doors into two
-products.
+`vpn connect` does not edit it either: it asks the app to connect with the
+settings the app already has. A second configuration format is the thing that
+makes two front doors into two products.
 
 ## What this does not do
 
-* **No background mode.** See above.
+* **No background mode for standalone `connect`.** See above. `vpn connect` is
+  asynchronous, but the app owns the work; it does not turn the CLI into a
+  daemon.
 * **No administrator password storage.** The CLI never stores one and never
   requires one. `--sudo-password` can *hand* it one for a single run, and the
   value is dropped after the one `sudo -S -v` that spends it. See Elevation.
-* **No control socket to the running app.** It answers questions itself, from
-  the same files, so it works when the app is closed.
 * **No `--json` on the connect *stream*.** `--json` prints one line when the
   tunnel is up; the tunnel's own output goes to stderr. A stream of JSON events
   is a bigger interface than anyone has asked for yet.
@@ -469,27 +809,52 @@ products.
 
 ## Installing it
 
-`publish.sh` builds the `turtlediver` product (target `TurtleDiverCLI`) with
-the agent, signs it with the same identity, and stages it at
-`/usr/local/bin/turtlediver` in the installer package. `verify_pkg` refuses a
-package that does not carry it — or carries one that will not run — the same way
-it refuses one that does not carry the agent: the command is part of what
-"installed" means. The disk image does not carry it, the same as the agent.
+`publish.sh` builds the `turtlediver` product (target `TurtleDiverCLI`) with the
+agent, signs it with the same identity as the app, and stages it at
+`/usr/local/bin/turtlediver` in the same installer package as
+`/Applications/TurtleDiver.app` and `/usr/local/libexec/turtlediver-agent`.
+`verify_pkg` refuses a package that does not carry the CLI — or carries one that
+is not signed as `turtlediver`, or will not run — the same way it refuses one
+that does not carry the agent: the command is part of what "installed" means.
+The build step signs the CLI with the app's identity and fails if the team is not
+`TEAM_ID`. The disk image does not carry it, the same as the agent.
+
+The app and the CLI must be signed by the same team, each under its exact
+identifier. `publish.sh` produces both from one package and verifies the team
+and identifier. A mismatch prevents the request from reaching the app's managers.
+The check is on the signature, not on a build number, so install the pair from
+the matching `.pkg` to keep them in step. A raw `swift build` debug binary is
+ad-hoc signed and has no team, so it cannot be used for app-mediated commands;
+use the installed `/usr/local/bin/turtlediver`.
 
 `/usr/local/bin` is the standard place for a package to put a command, and it is
 on the default `PATH` of both `zsh` and `bash`. A CLI whose first instruction is
 "add this directory to your `PATH`" is a CLI most people will not use.
 
+This document describes the interface in the current source. It is not a release
+announcement, and it does not promise that a shipped build contains it. The
+matching `.pkg` is the unit: a CLI installed without that app is not this
+feature.
+
 ## Checking it by hand
 
 ```sh
+# Standalone: these work with the app closed.
 turtlediver version
 turtlediver status --json
 turtlediver rules explain github.com
 turtlediver profile validate
+
 turtlediver connect          # Ctrl-C to end the tunnel
 
-# An agent: no terminal, no dialog, the password from the app's own item.
+# App-mediated: the app must be running, and the matching Automation switch on.
+turtlediver vpn status --json
+turtlediver remote status --json
+turtlediver diagnostics run --json
+turtlediver vpn connect --json      # approved once; one status check is optional
+
+# An unattended standalone connect: no terminal, no dialog, the password from
+# the app's own item.
 turtlediver connect --sudo-password keychain
 
 # A script holding the password in a variable.

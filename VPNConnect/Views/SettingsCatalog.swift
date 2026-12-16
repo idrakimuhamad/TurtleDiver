@@ -26,6 +26,7 @@ public enum SettingsRoute: String, Hashable, CaseIterable, Identifiable, Sendabl
     case setup
     case updates
     case advanced
+    case automation
 
     public var id: String { rawValue }
 }
@@ -147,7 +148,7 @@ public enum SettingsCatalog {
     /// cases stay decodable but do not create duplicate sidebar editors.
     public static let sidebarRoutes: [SettingsRoute] = [
         .overview, .traffic, .routes, .profiles, .devices, .history, .logs,
-        .vpn, .appearance, .setup, .updates, .advanced
+        .vpn, .appearance, .setup, .updates, .advanced, .automation
     ]
 
     public static let items: [SettingsItem] = [
@@ -220,7 +221,16 @@ public enum SettingsCatalog {
             tint: .red,
             group: .application,
             keywords: ["ports", "listener", "log", "path", "storage", "reset", "keychain",
-                       "diagnostics", "version"]
+                        "diagnostics", "version"]
+        ),
+        SettingsItem(
+            route: .automation,
+            title: "Automation",
+            subtitle: "Allow local tools to request one-time actions",
+            symbol: "command.square.fill",
+            tint: .orange,
+            group: .application,
+            keywords: ["automation", "cli", "local", "read", "control", "permission"]
         ),
     ]
 

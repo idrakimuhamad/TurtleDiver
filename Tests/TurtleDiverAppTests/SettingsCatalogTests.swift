@@ -48,7 +48,7 @@ final class SettingsCatalogTests: XCTestCase {
     /// other thing a user comes looking for by name rather than by concept.
     func testSetupAndUpdatesSitInApplicationAboveAdvanced() {
         let application = SettingsCatalog.items(in: .application).map(\.route)
-        XCTAssertEqual(application, [.appearance, .setup, .updates, .advanced])
+        XCTAssertEqual(application, [.appearance, .setup, .updates, .advanced, .automation])
     }
 
     // MARK: Copy

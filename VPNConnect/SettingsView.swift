@@ -280,7 +280,333 @@ struct SettingsView: View {
             UpdatesView()
         case .advanced:
             AdvancedView()
+        case .automation:
+            AutomationSettingsView()
         }
+    }
+}
+
+private extension AppOperation {
+    var requestTitle: String {
+        switch self {
+        case .vpnConnect: "Connect VPN"
+        case .vpnDisconnect: "Disconnect VPN"
+        case .vpnStatus: "Read VPN status"
+        case .remoteEnable: "Enable Remote Access"
+        case .remoteDisable: "Disable Remote Access"
+        case .remoteStatus: "Read Remote Access status"
+        case .diagnosticsRun: "Create a sanitized diagnostics snapshot"
+        }
+    }
+}
+
+/// Session-only consent; approvals never carry over to another request or launch.
+@MainActor
+final class AutomationConsent: ObservableObject {
+    static let shared = AutomationConsent()
+
+    @Published var readRequestsEnabled = false
+    @Published var controlRequestsEnabled = false
+
+    private init() {}
+
+    func allows(_ operation: AppOperation) -> Bool {
+        operation.requiresControl ? controlRequestsEnabled : readRequestsEnabled
+    }
+
+    /// Presents a one-shot, deny-by-default native confirmation. The timeout
+    /// closes only this alert; a modal already in progress is never interrupted.
+    func confirm(_ operation: AppOperation) -> Bool {
+        guard allows(operation), NSApp.modalWindow == nil else { return false }
+
+        let alert = NSAlert()
+        alert.messageText = "Approve this automation request?"
+        alert.informativeText = "Requested operation: \(operation.requestTitle).\n\nOther software running on this Mac may be able to launch TurtleDiver’s signed command-line tool. Approve only requests you expected.\(operation == .remoteEnable ? "\n\n\(DevicesView.enableWarning)" : "")"
+        alert.alertStyle = .warning
+        alert.addButton(withTitle: "Cancel")
+        alert.addButton(withTitle: operation == .remoteEnable ? "Enable" : "Allow Once")
+        alert.buttons.first?.keyEquivalent = "\u{1b}"
+        alert.buttons.last?.keyEquivalent = ""
+        alert.window.defaultButtonCell = alert.buttons.first?.cell as? NSButtonCell
+
+        let deadline = Date().addingTimeInterval(30)
+        let timeout = Timer(timeInterval: 30, repeats: false) { [weak alert] _ in
+            MainActor.assumeIsolated {
+                guard let window = alert?.window, NSApp.modalWindow === window else { return }
+                NSApp.abortModal()
+            }
+        }
+        RunLoop.main.add(timeout, forMode: .modalPanel)
+        NSApp.activate(ignoringOtherApps: true)
+        alert.window.makeKeyAndOrderFront(nil)
+        let response = alert.runModal()
+        timeout.invalidate()
+        return Date() < deadline && response == .alertSecondButtonReturn && allows(operation)
+    }
+}
+
+private struct AutomationSettingsView: View {
+    @ObservedObject private var consent = AutomationConsent.shared
+    @ObservedObject private var trust = AgentTrust.shared
+    @State private var acknowledgedFingerprint: UUID?
+    @State private var selectedScopes: Set<AppOperation> = []
+    @State private var selectedDuration = AgentTrust.GrantDuration.defaultChoice
+    @State private var onboardingClient = "OpenCode V2"
+    @State private var onboardingExpanded = false
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 22) {
+                MainSectionHeader(title: "Automation", subtitle: "Choose how local tools can use TurtleDiver")
+                Text("Trusted agent lets anyone using one paired MCP session run the VPN operations you select. It excludes one-off CLI commands and Remote Access. TurtleDiver and macOS may still ask you to authenticate.")
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Picker("Automation access", selection: modeBinding) {
+                    Text("Disabled").tag(AgentTrust.Mode.disabled)
+                    Text("Ask every time").tag(AgentTrust.Mode.ask)
+                    Text("Trusted agent").tag(AgentTrust.Mode.trusted)
+                }
+                .pickerStyle(.radioGroup)
+                .accessibilityHint("Choose whether this live MCP session is disabled, asks before every request, or uses a time-limited trusted pairing.")
+
+                onboardingGuide
+
+                if trust.mode == .ask {
+                    VStack(alignment: .leading, spacing: 14) {
+                        Text("Approve each CLI or MCP request in the app. These switches reset when you change modes or quit TurtleDiver.")
+                            .foregroundStyle(.secondary)
+                        Toggle("Allow read-only requests", isOn: $consent.readRequestsEnabled)
+                            .accessibilityHint("Allows read-only requests. Each request asks once.")
+                        Toggle("Allow connection controls", isOn: $consent.controlRequestsEnabled)
+                            .accessibilityHint("Allows connection changes. Each request asks once.")
+                    }
+                }
+
+                if trust.mode == .trusted {
+                    trustedAgentContent
+                }
+
+                Label("No credentials or logs are shared. Diagnostics are a sanitized local snapshot.", systemImage: "lock.shield")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 0)
+            }
+            .padding(24)
+            .frame(maxWidth: .infinity, alignment: .topLeading)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .onChange(of: trust.mode) { _, _ in
+            consent.readRequestsEnabled = false
+            consent.controlRequestsEnabled = false
+            resetPairingChoices()
+        }
+        .onChange(of: trust.pendingFingerprint) { _, _ in resetPairingChoices() }
+    }
+
+    private var modeBinding: Binding<AgentTrust.Mode> {
+        Binding(get: { trust.mode }, set: { trust.setMode($0) })
+    }
+
+    private var onboardingGuide: some View {
+        DisclosureGroup("Connect a local MCP client", isExpanded: $onboardingExpanded) {
+            VStack(alignment: .leading, spacing: 10) {
+                Text("Install the matching PKG to add the signed CLI at /usr/local/bin/turtlediver; the DMG alone does not. Keep TurtleDiver open.")
+                    .fixedSize(horizontal: false, vertical: true)
+                Text("Use a dedicated private project directory and session. Chats and clients sharing one MCP process share its grants. If you cannot isolate the session or inspect raw tool output, choose Ask every time.")
+                    .fixedSize(horizontal: false, vertical: true)
+                Picker("Client", selection: $onboardingClient) {
+                    Text("OpenCode V2").tag("OpenCode V2")
+                    Text("Claude Code").tag("Claude Code")
+                    Text("Codex").tag("Codex")
+                }
+                .pickerStyle(.menu)
+                Text(onboardingSnippet)
+                    .font(.system(size: 11, design: .monospaced))
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(10)
+                    .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 7))
+                CopyFeedbackButton(title: "Copy snippet", value: onboardingSnippet)
+                    .accessibilityHint("Copies only the displayed setup snippet. It does not run commands or change configuration.")
+                Text(onboardingClient == "Codex"
+                     ? "Merge this into .codex/config.toml in your trusted project. Update the existing table if present."
+                     : "Run this command in Terminal from your dedicated project directory.")
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Text("For Trusted agent, open pairing and call automation_pair in that session. Match the UUID in the raw tool result exactly to the pending fingerprint here. Don’t rely on a chat summary. Choose operations and duration, then approve. Pair again after expiry or restart. Never put secrets or the UUID in configuration.")
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .font(.callout)
+            .padding(.top, 8)
+        }
+        .transaction { $0.animation = nil }
+    }
+
+    private var onboardingSnippet: String {
+        switch onboardingClient {
+        case "Claude Code":
+            "claude mcp add --scope local --transport stdio turtlediver -- /usr/local/bin/turtlediver mcp"
+        case "Codex":
+            "[mcp_servers.turtlediver]\ncommand = \"/usr/local/bin/turtlediver\"\nargs = [\"mcp\"]"
+        default:
+            "opencode mcp add turtlediver -- /usr/local/bin/turtlediver mcp"
+        }
+    }
+
+    @ViewBuilder
+    private var trustedAgentContent: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            Text("Trust is limited to one live MCP session. It ends when that session exits or loses its socket, when TurtleDiver restarts, or when monitored VPN settings change. Pair again to restore access; trust never renews automatically.")
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            if let fingerprint = trust.activeFingerprint {
+                GroupBox("Trusted session") {
+                    VStack(alignment: .leading, spacing: 10) {
+                        LabeledContent("Fingerprint", value: fingerprint.uuidString)
+                            .textSelection(.enabled)
+                        Text("Allowed operations: \(scopeSummary(trust.scopes))")
+                            .fixedSize(horizontal: false, vertical: true)
+                        if let duration = trust.activeDuration {
+                            LabeledContent("Granted for", value: duration.label)
+                        }
+                        if let expiry = trust.activeExpiry {
+                            LabeledContent("Estimated local expiry", value: expiry.formatted(date: .long, time: .shortened))
+                        }
+                        Button("Revoke trust", role: .destructive) { trust.revoke() }
+                            .accessibilityHint("Immediately removes this session's trusted access.")
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.vertical, 4)
+                }
+            }
+
+            if trust.pairingOpen || trust.pendingFingerprint != nil {
+                GroupBox("Pair a session") {
+                    VStack(alignment: .leading, spacing: 12) {
+                        if trust.pairingOpen {
+                            Text("Pairing is open for up to 2 minutes. In the desired MCP session, call the zero-argument automation_pair tool. Compare its public UUID exactly with the pending fingerprint shown here.")
+                                .fixedSize(horizontal: false, vertical: true)
+                        } else {
+                            Text("This pairing window is no longer open. Do not approve this request; cancel it before starting another pairing.")
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        if let fingerprint = trust.pendingFingerprint {
+                            Text("Pending fingerprint: \(fingerprint.uuidString)")
+                                .font(.system(.body, design: .monospaced))
+                                .textSelection(.enabled)
+                                .accessibilityLabel("Pending public fingerprint \(fingerprint.uuidString)")
+
+                            Toggle(isOn: comparisonAcknowledgment(for: fingerprint)) {
+                                Text("I compared the exact UUID with the output from my intended session.")
+                            }
+                            .fixedSize(horizontal: false, vertical: true)
+
+                            Text("Choose how long to trust this session and which operations to allow. No operations are selected by default.")
+                                .foregroundStyle(.secondary)
+                            Picker("Session duration", selection: $selectedDuration) {
+                                ForEach(AgentTrust.GrantDuration.allCases, id: \.self) { duration in
+                                    Text(duration.label).tag(duration)
+                                }
+                            }
+                            .pickerStyle(.menu)
+                            .accessibilityHint("Choose how long this session may stay trusted. The choice is shown again before approval.")
+                            scopeToggle("Read VPN status", operation: .vpnStatus)
+                            scopeToggle("Connect VPN", operation: .vpnConnect)
+                            scopeToggle("Disconnect VPN", operation: .vpnDisconnect)
+
+                            Button("Approve this fingerprint…") { approvePending(fingerprint) }
+                                .disabled(!trust.pairingOpen || acknowledgedFingerprint != fingerprint || selectedScopes.isEmpty)
+                                .accessibilityHint("Requires your UUID comparison acknowledgment and a second local confirmation. No permissions are selected by default.")
+                        } else {
+                            Text("Waiting for a pairing request from the intended MCP session…")
+                                .foregroundStyle(.secondary)
+                        }
+                        Button("Cancel pairing", role: .cancel) { trust.revoke() }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.vertical, 4)
+                }
+            } else if trust.activeFingerprint == nil {
+                Button("Open pairing for 2 minutes") {
+                    resetPairingChoices()
+                    trust.beginPairing()
+                }
+                .accessibilityHint("Opens a temporary pairing window. You must then call automation_pair in the intended MCP session and compare its UUID here.")
+            }
+        }
+    }
+
+    private func comparisonAcknowledgment(for fingerprint: UUID) -> Binding<Bool> {
+        Binding(
+            get: { acknowledgedFingerprint == fingerprint },
+            set: { acknowledgedFingerprint = $0 ? fingerprint : nil }
+        )
+    }
+
+    private func scopeToggle(_ title: String, operation: AppOperation) -> some View {
+        Toggle(title, isOn: Binding(
+            get: { selectedScopes.contains(operation) },
+            set: { selected in
+                if selected { selectedScopes.insert(operation) }
+                else { selectedScopes.remove(operation) }
+            }
+        ))
+    }
+
+    private func approvePending(_ fingerprint: UUID) {
+        let scopesToApprove = selectedScopes
+        let durationToApprove = selectedDuration
+        guard trust.mode == .trusted,
+              trust.pairingOpen,
+              trust.pendingFingerprint == fingerprint,
+              acknowledgedFingerprint == fingerprint,
+              !scopesToApprove.isEmpty,
+              confirmPairing(fingerprint, scopes: scopesToApprove, duration: durationToApprove) else { return }
+        // Recheck after the modal: a newer request must never inherit this action.
+        guard trust.mode == .trusted,
+              trust.pairingOpen,
+              trust.pendingFingerprint == fingerprint,
+              acknowledgedFingerprint == fingerprint,
+              selectedScopes == scopesToApprove,
+              selectedDuration == durationToApprove else { return }
+        trust.approve(fingerprint: fingerprint, scopes: scopesToApprove, duration: durationToApprove)
+        resetPairingChoices()
+    }
+
+    private func confirmPairing(_ fingerprint: UUID, scopes: Set<AppOperation>, duration: AgentTrust.GrantDuration) -> Bool {
+        guard NSApp.modalWindow == nil else { return false }
+        let alert = NSAlert()
+        alert.messageText = "Approve this exact MCP session?"
+        alert.informativeText = "Fingerprint: \(fingerprint.uuidString)\n\nOnly approve if you compared this exact UUID with the output from the MCP session you intended. Approved operations: \(scopeSummary(scopes)).\n\nTrust duration: \(duration.label). It ends when the MCP session exits, its socket is lost, or TurtleDiver restarts; it will not renew automatically."
+        alert.alertStyle = .warning
+        alert.addButton(withTitle: "Cancel")
+        alert.addButton(withTitle: "Approve Selected Operations")
+        alert.buttons.first?.keyEquivalent = "\u{1b}"
+        alert.buttons.last?.keyEquivalent = ""
+        alert.window.defaultButtonCell = alert.buttons.first?.cell as? NSButtonCell
+        NSApp.activate(ignoringOtherApps: true)
+        alert.window.makeKeyAndOrderFront(nil)
+        return alert.runModal() == .alertSecondButtonReturn
+    }
+
+    private func scopeSummary(_ scopes: Set<AppOperation>) -> String {
+        let order: [AppOperation] = [.vpnStatus, .vpnConnect, .vpnDisconnect]
+        let labels: [AppOperation: String] = [
+            .vpnStatus: "Read VPN status",
+            .vpnConnect: "Connect VPN",
+            .vpnDisconnect: "Disconnect VPN"
+        ]
+        let selected = order.filter(scopes.contains).compactMap { labels[$0] }
+        return selected.isEmpty ? "None" : selected.joined(separator: ", ")
+    }
+
+    private func resetPairingChoices() {
+        acknowledgedFingerprint = nil
+        selectedScopes = []
+        selectedDuration = .defaultChoice
     }
 }
 

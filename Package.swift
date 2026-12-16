@@ -189,6 +189,7 @@ let package = Package(
                 "KeychainHelper.swift",
                 "SettingsManager.swift",
                 "VPNManager.swift",
+                "AppAutomation.swift",
                 "Views/MainSection.swift",
                 "Views/MainWindowLayout.swift",
                 "Views/SettingsCatalog.swift",

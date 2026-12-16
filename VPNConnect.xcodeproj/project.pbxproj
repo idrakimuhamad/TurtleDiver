@@ -54,6 +54,8 @@
 		7C0FFEE30000000000000002 /* VPNRuleGenerator.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7C0FFEE30000000000000012 /* VPNRuleGenerator.swift */; };
 		7C0FFEEB0000000000000001 /* LANAddress.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7C0FFEEB0000000000000011 /* LANAddress.swift */; };
 		A1B2C3D4E5F60718293A4B5C /* Tailscale.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D4E5F60718293A4B5D /* Tailscale.swift */; };
+		B1C2D3E4F5A60718293A4B60 /* AppAutomation.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1C2D3E4F5A60718293A4B61 /* AppAutomation.swift */; };
+		B1C2D3E4F5A60718293A4B62 /* AppControl.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1C2D3E4F5A60718293A4B63 /* AppControl.swift */; };
 		7C0FFEC00000000000000001 /* RemoteRouter.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7C0FFEC00000000000000011 /* RemoteRouter.swift */; };
 		7C0FFED00000000000000001 /* RemoteRouterGuard.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7C0FFED00000000000000011 /* RemoteRouterGuard.swift */; };
 		7C0FFEC00000000000000002 /* RemoteAccessController.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7C0FFEC00000000000000012 /* RemoteAccessController.swift */; };
@@ -167,6 +169,8 @@
 		7C0FFEE30000000000000012 /* VPNRuleGenerator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VPNRuleGenerator.swift; sourceTree = "<group>"; };
 		7C0FFEEB0000000000000011 /* LANAddress.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LANAddress.swift; sourceTree = "<group>"; };
 		A1B2C3D4E5F60718293A4B5D /* Tailscale.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Tailscale.swift; sourceTree = "<group>"; };
+		B1C2D3E4F5A60718293A4B61 /* AppAutomation.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppAutomation.swift; sourceTree = "<group>"; };
+		B1C2D3E4F5A60718293A4B63 /* AppControl.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppControl.swift; sourceTree = "<group>"; };
 		7C0FFEC00000000000000011 /* RemoteRouter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RemoteRouter.swift; sourceTree = "<group>"; };
 		7C0FFED00000000000000011 /* RemoteRouterGuard.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RemoteRouterGuard.swift; sourceTree = "<group>"; };
 		7C0FFEC00000000000000012 /* RemoteAccessController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RemoteAccessController.swift; sourceTree = "<group>"; };
@@ -255,6 +259,7 @@
 				7C0FFEE60000000000000020 /* Views */,
 				1A2B3C7F1234567890ABCDEF /* EngineController.swift */,
 				7C0FFEC00000000000000012 /* RemoteAccessController.swift */,
+				B1C2D3E4F5A60718293A4B61 /* AppAutomation.swift */,
 				1A2B3C4C1234567890ABCDEF /* AppDelegate.swift */,
 				1A2B3C6B1234567890ABCDEF /* main.swift */,
 				1A2B3C701234567890ABCDEF /* VPNManager.swift */,
@@ -343,6 +348,7 @@
 				A1B2C3D4E5F60718293A4B5D /* Tailscale.swift */,
 				7C0FFEC00000000000000011 /* RemoteRouter.swift */,
 				7C0FFED00000000000000011 /* RemoteRouterGuard.swift */,
+				B1C2D3E4F5A60718293A4B63 /* AppControl.swift */,
 			);
 			path = System;
 			sourceTree = "<group>";
@@ -536,6 +542,8 @@
 				7C0FFEC00000000000000001 /* RemoteRouter.swift in Sources */,
 				7C0FFED00000000000000001 /* RemoteRouterGuard.swift in Sources */,
 				7C0FFEC00000000000000002 /* RemoteAccessController.swift in Sources */,
+				B1C2D3E4F5A60718293A4B60 /* AppAutomation.swift in Sources */,
+				B1C2D3E4F5A60718293A4B62 /* AppControl.swift in Sources */,
 				1A2B3C7E1234567890ABCDEF /* EngineController.swift in Sources */,
 				7C0FFEE50000000000000001 /* DashboardView.swift in Sources */,
 				7C0FFEE50000000000000002 /* ProfilesView.swift in Sources */,
@@ -709,7 +717,7 @@
 				CODE_SIGN_ENTITLEMENTS = VPNConnect/VPNConnect.entitlements;
 				CODE_SIGN_STYLE = Automatic;
 				COMBINE_HIDPI_IMAGES = YES;
-				CURRENT_PROJECT_VERSION = 19;
+				CURRENT_PROJECT_VERSION = 20;
 				DEVELOPMENT_TEAM = KT7QU923S8;
 				ENABLE_HARDENED_RUNTIME = YES;
 				ENABLE_USER_SCRIPT_SANDBOXING = NO;
@@ -722,7 +730,7 @@
 					"$(inherited)",
 					"@executable_path/../Frameworks",
 				);
-				MARKETING_VERSION = 2.2.0;
+				MARKETING_VERSION = 2.3.0;
 				PRODUCT_BUNDLE_IDENTIFIER = com.xvii.kurakura.vpn;
 				PRODUCT_NAME = TurtleDiver;
 				SWIFT_EMIT_LOC_STRINGS = YES;
@@ -739,7 +747,7 @@
 				CODE_SIGN_ENTITLEMENTS = VPNConnect/VPNConnect.entitlements;
 				CODE_SIGN_STYLE = Automatic;
 				COMBINE_HIDPI_IMAGES = YES;
-				CURRENT_PROJECT_VERSION = 19;
+				CURRENT_PROJECT_VERSION = 20;
 				DEVELOPMENT_TEAM = KT7QU923S8;
 				ENABLE_HARDENED_RUNTIME = YES;
 				ENABLE_USER_SCRIPT_SANDBOXING = NO;
@@ -752,7 +760,7 @@
 					"$(inherited)",
 					"@executable_path/../Frameworks",
 				);
-				MARKETING_VERSION = 2.2.0;
+				MARKETING_VERSION = 2.3.0;
 				PRODUCT_BUNDLE_IDENTIFIER = com.xvii.kurakura.vpn;
 				PRODUCT_NAME = TurtleDiver;
 				SWIFT_EMIT_LOC_STRINGS = YES;

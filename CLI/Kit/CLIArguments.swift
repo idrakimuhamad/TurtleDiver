@@ -117,7 +117,11 @@ public struct ParsedCommandLine: Equatable {
                 continue
             }
             guard Self.knownSwitches.contains(name) else {
-                throw CLIFailure.usage("unknown option --\(name)")
+                if let command = parsed.command,
+                   ["version", "status", "connect", "disconnect", "rules", "profile", "help"].contains(command) {
+                    throw CLIFailure.usage("unknown option --\(name)")
+                }
+                throw CLIFailure.usage("unknown option")
             }
             parsed.switches.insert(name)
         }

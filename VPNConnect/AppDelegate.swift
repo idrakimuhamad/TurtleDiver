@@ -55,6 +55,14 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     var settingsWindowController: SettingsWindowController?
     var menuBarManager: MenuBarManager!
     private var cancellables = Set<AnyCancellable>()
+
+    /// The automation surface, bound to the real managers below. Nil when the
+    /// socket could not be started, which is the only failure mode: there is no
+    /// second way to reach these operations.
+    private var controlServer: AppControlServer?
+    /// Set at the very start of the quit path, before any teardown. An
+    /// automation request that arrives after this is refused, not raced.
+    private var isTerminating = false
     
     func applicationDidFinishLaunching(_ aNotification: Notification) {
         _ = NSApp.setActivationPolicy(.accessory)
@@ -138,6 +146,14 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         _ = EngineController.shared // auto-starts the engine when enabled
         _ = RemoteAccessController.shared
         StartupLog.write("Step 5 done.")
+
+        // 6. Automation control surface. Started only after both managers exist,
+        // so a request that arrives before the launch finished has nothing to
+        // talk to and is refused by the missing socket rather than by a policy
+        // deciding on half-built state. Stopped first in `applicationWillTerminate`.
+        StartupLog.write("Step 6: Starting automation control server...")
+        startAutomation()
+        StartupLog.write("Step 6 done. Listening: \(controlServer != nil)")
         
         // 7. Apply initial theme
         applyTheme(SettingsManager.shared.theme)
@@ -156,6 +172,54 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         StartupLog.write("applicationDidFinishLaunching complete")
     }
     
+    /// Binds the automation socket to the real managers.
+    ///
+    /// The split is the point: `AppAutomation` decides and never touches a
+    /// singleton, `AppControlServer` moves one request and one reply, and this
+    /// method is the only place that knows both and the app. Consent and the
+    /// one-shot confirmation come from the Settings window's `AutomationConsent`,
+    /// so the dialog is the same AppKit alert the app already shows for Remote
+    /// Access, warning included.
+    @MainActor
+    private func startAutomation() {
+        let automation = AppAutomation(bindings: AppAutomation.Bindings(
+            trust: AgentTrust.shared,
+            grants: { AutomationConsent.shared.allows($0) },
+            confirm: { AutomationConsent.shared.confirm($0) },
+            isReady: { [weak self] in
+                guard let self, !self.isTerminating else { return false }
+                // A modal is the user's own dialog; a request must not stack a
+                // second one on top of it or act behind it.
+                return NSApp.modalWindow == nil
+            },
+            vpn: { AppAutomation.vpnState(VPNManager.shared.status) },
+            remote: { AppAutomation.remoteState(RemoteAccessController.shared.phase) },
+            remoteEnabled: { SettingsManager.shared.remoteAccessEnabled },
+            connect: { VPNManager.shared.connect() },
+            disconnect: { VPNManager.shared.disconnect() },
+            setRemoteEnabled: { RemoteAccessController.shared.setEnabled($0) }
+        ))
+
+        let server = AppControlServer()
+        do {
+            // One synchronous step on the main actor. `pair` is the only way a
+            // session can become the pending fingerprint; `ended` is how the
+            // server reports a connection that went away on its own.
+            try server.start(
+                pair: { session in AgentTrust.shared.admit(session) },
+                ended: { session in AgentTrust.shared.sessionEnded(session) },
+                handler: { operation, session, live in
+                    automation.handle(operation, session: session, live: live)
+                }
+            )
+            controlServer = server
+        } catch {
+            // No fallback and no second path. Without the socket the app is
+            // exactly as it was before this feature existed.
+            StartupLog.write("Automation control server unavailable: \(error)")
+        }
+    }
+
     private func applyTheme(_ theme: AppTheme) {
         switch theme {
         case .system:
@@ -240,6 +304,14 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         // drained. A launch line with no `ended` line is a quit that did not
         // finish its cleanup; a `began` line on its own says the cleanup hung.
         LifecycleLog.append(.willTerminateBegan)
+
+        // Automation first, before anything it can reach begins to come down:
+        // trust ends, the socket stops answering, and a request that was queued
+        // behind it sees `unavailable` instead of a half-torn-down app.
+        isTerminating = true
+        AgentTrust.shared.shutdown()
+        controlServer?.stop()
+        controlServer = nil
 
         EngineController.shared.shutdown()
         RemoteAccessController.shared.shutdown()
@@ -758,3 +830,13 @@ final class MenuBarManager: NSObject {
         }
     }
 }
+
+// MARK: - Automation session authority
+
+/// The server's paired connection is the production `AgentTrustSession`.
+///
+/// Declared here rather than in `AppAutomation.swift` so the SwiftPM glue
+/// target — which compiles the policy without the socket — never has to see the
+/// server class. Identity is the object itself; the fingerprint is only the
+/// value a person compares.
+extension AppControlSession: AgentTrustSession {}
