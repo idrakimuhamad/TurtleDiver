@@ -28,7 +28,7 @@ GitHub releases built with `./publish.sh --local` sign the app, CLI, tunnel help
 Download the installer and the `.sha256` file from the same release. In Terminal, open the download folder and run this example with your installer's filename:
 
 ```bash
-shasum -a 256 TurtleDiver-2.3.0.dmg
+shasum -a 256 TurtleDiver-2.3.1.dmg
 ```
 
 Compare the result with the line for that filename in the `.sha256` file. If the hashes differ, stop. A match checks the file against the release, not the publisher's identity.
@@ -302,7 +302,9 @@ At teardown the app looks in three places, in order: `run/openconnect.pid`, the 
 
 ## Upgrading from an earlier version
 
-**What's new in 2.3.0 (build 20).** Automation starts **Disabled**.
+**What's new in 2.3.1 (build 21).** The menu bar icon no longer appears dimmed when the VPN is disconnected.
+
+**From 2.3.0 (build 20).** Automation starts **Disabled**.
 
 - **Agent Integration.** **Settings ▸ Application ▸ Automation** adds **Disabled**, **Ask every time**, and **Trusted agent** access; see [Agents and app-mediated commands](#agents-and-app-mediated-commands).
 - **App-mediated CLI and MCP.** `vpn`, `remote`, `diagnostics run`, and the stdio `mcp` server ask the running app and never fall back to standalone commands; see [`docs/CLI.md`](docs/CLI.md).

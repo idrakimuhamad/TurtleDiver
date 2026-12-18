@@ -524,9 +524,7 @@ final class MenuBarManager: NSObject {
             button.contentTintColor = NSColor.systemGreen
             
         case .disconnected:
-            // Ensure it looks "inactive" or just normal?
-            // Usually inactive icons are just the icon.
-            button.contentTintColor = EngineController.shared.engineRunning ? nil : NSColor.secondaryLabelColor
+            button.contentTintColor = nil
             
         case .connecting, .disconnecting:
             // Maybe orange?
