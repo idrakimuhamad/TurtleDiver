@@ -404,12 +404,13 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 }
 
 @MainActor
-final class MenuBarManager: NSObject {
+final class MenuBarManager: NSObject, NSPopoverDelegate {
     private var statusItem: NSStatusItem!
     private let popover = NSPopover()
     private var contextMenu = NSMenu()
     private var cancellables = Set<AnyCancellable>()
     private var lastKnownStatus: VPNStatus = .disconnected
+    private var outsideClickMonitor: Any?
     
     override init() {
         StartupLog.write("MenuBarManager.init: creating status item...")
@@ -418,6 +419,7 @@ final class MenuBarManager: NSObject {
         StartupLog.write("MenuBarManager.init: statusItem created: \(statusItem != nil)")
 
         popover.behavior = .transient
+        popover.delegate = self
         popover.animates = true
         popover.contentSize = NSSize(width: 380, height: 480)
         popover.contentViewController = NSHostingController(rootView: MainView(
@@ -507,32 +509,11 @@ final class MenuBarManager: NSObject {
     private func updateStatusItem(for status: VPNStatus) {
         guard let button = statusItem.button else { return }
         
-        // Use the custom menu bar icon
-        // Since we configured it as a template image in Assets.xcassets, 
-        // we can set contentTintColor to indicate status if desired.
-        
-        button.image = Self.currentIcon(engineOn: EngineController.shared.engineRunning)
-        
-        switch status {
-        case .connected:
-            // For connected state, maybe we want it to be distinct?
-            // Since it's a template image, it adopts the system text color (black/white).
-            // We can try to tint it green, but macOS menu bar icons are usually monochrome.
-            // Let's stick to the icon, but maybe we can change opacity or add an overlay if needed.
-            // For now, the user requested "use icon-menu-bar.png for the menubar".
-            // We'll keep the icon consistent.
-            button.contentTintColor = NSColor.systemGreen
-            
-        case .disconnected:
-            button.contentTintColor = nil
-            
-        case .connecting, .disconnecting:
-            // Maybe orange?
-            button.contentTintColor = NSColor.systemOrange
-            
-        case .error:
-            button.contentTintColor = NSColor.systemRed
-        }
+        // Template images let macOS adapt the icon to the menu bar background.
+        // Status is shown by shape instead of a fixed tint, which can be
+        // unreadable when the wallpaper and appearance disagree.
+        button.contentTintColor = nil
+        button.image = Self.currentIcon(for: status, engineOn: EngineController.shared.engineRunning)
 
         let remote = RemoteAccessController.shared
         let engine = EngineController.shared
@@ -553,17 +534,40 @@ final class MenuBarManager: NSObject {
     }
 
     func togglePopover() {
-        if popover.isShown { popover.performClose(nil) }
+        if popover.isShown { closePopover() }
         else { showPopover() }
     }
 
     func showPopover() {
         guard !popover.isShown, let button = statusItem.button else { return }
+        NSApp.activate(ignoringOtherApps: true)
         popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+        installOutsideClickMonitor()
     }
 
     func closePopover() {
+        removeOutsideClickMonitor()
         if popover.isShown { popover.performClose(nil) }
+    }
+
+    func popoverDidClose(_ notification: Notification) {
+        removeOutsideClickMonitor()
+    }
+
+    private func installOutsideClickMonitor() {
+        guard outsideClickMonitor == nil else { return }
+        outsideClickMonitor = NSEvent.addGlobalMonitorForEvents(
+            matching: [.leftMouseDown, .rightMouseDown]
+        ) { [weak self] _ in
+            Task { @MainActor in self?.closePopover() }
+        }
+    }
+
+    private func removeOutsideClickMonitor() {
+        if let monitor = outsideClickMonitor {
+            NSEvent.removeMonitor(monitor)
+            outsideClickMonitor = nil
+        }
     }
 
     private static func statusWord(_ status: VPNStatus) -> String {
@@ -695,10 +699,13 @@ final class MenuBarManager: NSObject {
         contextMenu = menu
     }
 
-    /// Status-bar icon: base asset with a distinct look while the engine is
-    /// listening (asset catalog ships `MenuBarIcon` / `MenuBarIconEngine`;
-    /// falls back to the base icon when the engine variant is missing).
-    private static func currentIcon(engineOn: Bool) -> NSImage? {
+    /// Status-bar icon: template assets adapt to the menu bar behind them.
+    /// A connected icon adds a small badge so the state is clear in both
+    /// light and dark menu bars without relying on a fixed tint.
+    private static func currentIcon(for status: VPNStatus, engineOn: Bool) -> NSImage? {
+        if case .connected = status, let connectedIcon = NSImage(named: "MenuBarIconConnected") {
+            return connectedIcon
+        }
         if engineOn, let engineIcon = NSImage(named: "MenuBarIconEngine") {
             return engineIcon
         }
